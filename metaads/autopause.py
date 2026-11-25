@@ -16,9 +16,8 @@ from typing import Callable
 from . import jobrunner
 from .adaccount import fetch_adsets, insights_field, make_client, managed_account, managed_rows, sum_action
 from .config import Settings
-from .messages import PAUSED, WARN, blocks, entry, headline
 from .meta import GraphClient
-from .money import rs
+from .messages import WARN, blocks, headline
 from .notify import Notifier, TelegramNotifier
 from .rules import evaluate
 
@@ -78,19 +77,10 @@ class AutoPauser:
         return out
 
 
-def report_text(result: RunResult, apply: bool) -> str | None:
-    """The alert: which ad sets were paused and why. Nothing paused and nothing failed: no alert. A dry run (nothing is
-    ever paused) reports what it would pause, so trying the job out shows something."""
-    shown = [(s, r) for s, r in result.flagged if s.id in result.paused] if apply else result.flagged
-    if not shown and not result.errors:
-        return None
-    count = f"{len(shown)} ad set{'s' if len(shown) != 1 else ''}"
-    head = (headline(PAUSED, f"Auto-pause: {count} paused") if apply
-            else headline(PAUSED, f"Auto-pause DRY RUN: {count} would be paused (nothing was changed)"))
-    items = [entry(f"{stat.language} · {stat.name}", f"Why: {reason}", f"Spend {rs(stat.spend)} · results {stat.results}",
-                   n=i) for i, (stat, reason) in enumerate(shown, 1)]
-    problems = [headline(WARN, e) for e in result.errors]
-    return blocks(head if shown else None, *items, *problems)
+def failure_text(result: RunResult) -> str | None:
+    """The Telegram alert: only failures (an ad set that could not be paused). Which ad sets were paused is not sent
+    (every 2 hours it is too much); it is in the journal."""
+    return blocks(*[headline(WARN, e) for e in result.errors]) if result.errors else None
 
 
 def run_job(settings: Settings, make_client: Callable[[], GraphClient], notifier: Notifier, environ, apply: bool,
@@ -103,7 +93,7 @@ def run_job(settings: Settings, make_client: Callable[[], GraphClient], notifier
         "Auto-pause", heartbeat, notifier, execute,
         summary=lambda r: f"checked {r.checked} active ad sets, flagged {len(r.flagged)}, paused {len(r.paused)}, "
                           f"errors {len(r.errors)}",
-        report=lambda r: report_text(r, apply))
+        report=failure_text)
 
 
 def main(argv: list[str] | None = None) -> int:

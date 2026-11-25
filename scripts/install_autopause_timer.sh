@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the systemd timer that runs the auto-pause job (metaads.autopause) every schedules.autopause_every_hours
 # hours (config/settings.yaml) on the hours of the server clock (UTC). Safe to re-run; run it again after changing the schedule or switching between dry run and live.
-#   scripts/install_autopause_timer.sh           dry run: reports what it would pause, pauses nothing
+#   scripts/install_autopause_timer.sh           dry run: logs what it would pause, pauses nothing
 #   scripts/install_autopause_timer.sh --apply   live: really pauses losing ad sets
 # Code, config/settings.yaml and .env changes need no reinstall: every run is a fresh process that reads them.
 # Re-run this script if uv moves or is upgraded (the unit stores its absolute path).

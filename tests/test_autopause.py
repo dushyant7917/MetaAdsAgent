@@ -75,6 +75,13 @@ class FakeMeta:
         return httpx.Response(200, json=out)
 
 
+@pytest.fixture
+def pings(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(jobrunner, "ping", lambda url, suffix="": calls.append(suffix))
+    return calls
+
+
 class Notes:
     def __init__(self):
         self.texts: list[str] = []
@@ -83,17 +90,9 @@ class Notes:
         self.texts.append(text)
 
 
-@pytest.fixture
-def pings(monkeypatch):
-    calls: list[str] = []
-    monkeypatch.setattr(jobrunner, "ping", lambda url, suffix="": calls.append(suffix))
-    return calls
-
-
-def go(fake, apply, notes=None, env=ENV):
-    notes = notes or Notes()
+def go(fake, apply, notes, env=ENV):
     client = lambda: GraphClient.from_settings("tok", load_settings(), transport=httpx.MockTransport(fake), sleep=lambda x: None, backoff=0)
-    return run_job(S, client, notes, env, apply, "https://hc-ping.com/x"), notes
+    return run_job(S, client, notes, env, apply, "https://hc-ping.com/x")
 
 
 def test_one_read_and_one_batch_pause_only_the_losers(pings):
@@ -103,7 +102,8 @@ def test_one_read_and_one_batch_pause_only_the_losers(pings):
                       row("4", "c-ta", 1000, 10),            # cpr 100: keep
                       row("5", "c-other", 9999, 0),          # a campaign not in .env: ignored
                       row("6", "c-hi", None, 0)]])           # never delivered: no insights, keep
-    code, notes = go(fake, apply=True)
+    notes = Notes()
+    code = go(fake, True, notes)
     assert code == 0 and len(fake.reads) == 1 and len(fake.batches) == 1
     assert fake.reads[0]["path"].endswith("/act_111/adsets")
     assert json.loads(fake.reads[0]["filtering"]) == [{"field": "effective_status", "operator": "IN", "value": ["ACTIVE"]}]
@@ -111,54 +111,52 @@ def test_one_read_and_one_batch_pause_only_the_losers(pings):
     assert 'action_attribution_windows(["7d_click"])' in fake.reads[0]["fields"]            # the same click window as the ad sets
     assert [(op["relative_url"], op["body"]) for op in fake.batches[0]] == [("1", "status=PAUSED"), ("3", "status=PAUSED")]
     assert pings == ["/start", ""]
-    assert len(notes.texts) == 1
-    text = notes.texts[0]
-    assert text.startswith("⏸ Auto-pause: 2 ad sets paused\n\n1. Hindi · as 1\n   Why: no results after spending Rs 200.00 "
-                           "(the limit is Rs 150.00)\n   Spend Rs 200.00 · results 0\n\n2. Tamil · as 3\n")      # a blank line between ad sets
-    assert "cost per result Rs 140.00 is above the Rs 130.00 limit for ad sets with 10+ results (this one has 10)" in text
-    assert "as 2" not in text and "as 4" not in text                                                # only paused ones are listed
+    assert notes.texts == []                                                                         # paused ad sets are not reported
 
 
 def test_dry_run_reads_once_and_never_writes(pings):
     fake = FakeMeta([[row("1", "c-hi", 200, 0)]])
-    code, notes = go(fake, apply=False)
-    assert code == 0 and len(fake.reads) == 1 and fake.batches == []
-    assert "DRY RUN: 1 ad set would be paused" in notes.texts[0] and "1. Hindi · as 1" in notes.texts[0]
+    notes = Notes()
+    code = go(fake, False, notes)
+    assert code == 0 and len(fake.reads) == 1 and fake.batches == [] and notes.texts == []
 
 
 def test_nothing_flagged_means_no_write_and_no_telegram(pings):
     fake = FakeMeta([[row("1", "c-hi", 100, 0), row("2", "c-ta", 500, 5)]])
-    code, notes = go(fake, apply=True)
+    notes = Notes()
+    code = go(fake, True, notes)
     assert code == 0 and fake.batches == [] and notes.texts == [] and pings == ["/start", ""]
 
 
 def test_results_use_the_configured_action_type_only(pings):
     fake = FakeMeta([[row("1", "c-hi", 200, 3, action="link_click_total")]])      # not a trial start: still 0 results
-    go(fake, apply=True)
+    go(fake, True, Notes())
     assert len(fake.batches) == 1
 
 
 def test_pagination_follows_the_cursor(pings):
     fake = FakeMeta([[row("1", "c-hi", 200, 0)], [row("2", "c-ta", 300, 0)]])
-    code, _ = go(fake, apply=True)
+    go(fake, True, Notes())
     assert len(fake.reads) == 2 and [op["relative_url"] for op in fake.batches[0]] == ["1", "2"]
 
 
-def test_failed_pause_is_reported_and_fails_the_run(pings):
+def test_failed_pause_is_reported_without_listing_the_paused(pings):
     fake = FakeMeta([[row("1", "c-hi", 200, 0), row("2", "c-hi", 300, 0)]], fail_pause=["1"])
-    code, notes = go(fake, apply=True)
+    notes = Notes()
+    code = go(fake, True, notes)
     assert code == 1 and pings == ["/start", "/fail"]
-    assert "Auto-pause: 1 ad set paused" in notes.texts[0] and "1. Hindi · as 2" in notes.texts[0]
-    assert "Hindi · as 1" not in notes.texts[0]                                                      # not paused: not listed
-    assert "⚠️ could not pause as 1" in notes.texts[0]
+    assert len(notes.texts) == 1 and "⚠️ could not pause as 1" in notes.texts[0]
+    assert "Auto-pause:" not in notes.texts[0] and "as 2" not in notes.texts[0]                         # no list of paused ad sets
 
 
 def test_failed_read_alerts_and_fails(pings):
-    code, notes = go(FakeMeta([[]], fail_read=True), apply=True)
+    notes = Notes()
+    code = go(FakeMeta([[]], fail_read=True), True, notes)
     assert code == 1 and pings == ["/start", "/fail"] and "Auto-pause failed" in notes.texts[0] and "token expired" in notes.texts[0]
 
 
 def test_no_campaign_ids_fails_instead_of_silently_doing_nothing(pings):
     fake = FakeMeta([[]])
-    code, notes = go(fake, apply=True, env={"META_AD_ACCOUNT_ID": "111"})
+    notes = Notes()
+    code = go(fake, True, notes, env={"META_AD_ACCOUNT_ID": "111"})
     assert code == 1 and fake.reads == [] and "META_CAMPAIGN_ID" in notes.texts[0] and pings == ["/start", "/fail"]

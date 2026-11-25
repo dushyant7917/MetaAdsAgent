@@ -25,7 +25,8 @@ Meta ad text and headline are the ad's `spoken_text`.
    ads continues where it stopped and creates nothing twice.
 
 ## Automatic changes after upload (not done by you)
-Two timers outside Hermes change ad sets on their own by fixed rules, and report on Telegram when they act. Do not
+Two timers outside Hermes change ad sets on their own by fixed rules. Auto-pause reports on Telegram only when it fails; the budget
+increase reports on Telegram when it raises a budget. Do not
 repeat or undo their work; if the owner asks, only explain it:
 - Auto-pause, every {{schedules.autopause_every_hours}} hours: pauses an ACTIVE ad set with no results once it has spent too much, or whose cost per
   result is above the limit for its number of results.
