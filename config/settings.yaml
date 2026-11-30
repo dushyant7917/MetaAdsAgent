@@ -184,7 +184,7 @@ old_data:                      # metaads.old_data, runs as set in schedules (scr
   discarded_keep_days: 2       # an ad you dropped or redid, or that failed, loses its files this many days after that; a redo plan you never answered protects its ad for this long
 
 ad_planning:                   # metaads.planning: how many new ads the rest of the month can afford. Amounts here are Rs, not paise
-  monthly_budget_inr: 200000   # Rs 2,00,000 for all managed campaigns together; a new ad set's daily budget is meta.daily_budget
+  monthly_budget_inr: 500000   # Rs 5,00,000 for all managed campaigns together; a new ad set's daily budget is meta.daily_budget
   gst_pct: 18                  # 18% GST charged by Meta on top of ad spend in India (0 to disable)
   languages: [hi]              # languages to plan ads for (omitted = all managed campaigns)
   formats: [video]             # ad formats to suggest in plans: [video], [image], or both [video, image]
