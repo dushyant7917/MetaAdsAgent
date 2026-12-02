@@ -15,6 +15,7 @@ from metaads.planning import (Inputs, PlanningError, Planner, allocate, build_pl
 
 BASE = load_settings().to_dict()
 # test_planning tests the unconstrained baseline (all languages, merit-based format split)
+BASE["ad_planning"]["monthly_budget_inr"] = 200000
 BASE["ad_planning"].pop("languages", None)
 BASE["ad_planning"].pop("formats", None)
 BASE["ad_planning"].pop("gst_pct", None)
