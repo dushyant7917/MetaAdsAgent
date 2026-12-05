@@ -250,6 +250,8 @@ class RedoPlanner:
                     "body": a["new_body"] or job["body"], "duration": a["duration"] or job["duration"],
                     "estimate": job["estimate"], "redo_of": job["id"], "review": REVIEW_PENDING,
                     "ad_format": a.get("format", FORMAT_VIDEO)}
+            if not is_image_ad:                                          # the hook may have launched since the plan
+                self.p.check_new_hook(item["language"], item["spoken_text"], item["thumbnail_text"], item["body"])
             if is_image_ad:
                 item["duration"], item["estimate"] = None, None
             elif (a["new_spoken_text"] or item["duration"] is None) and a["duration"] is None:

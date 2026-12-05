@@ -27,7 +27,7 @@ and `approve_redo` at once (steps 1 to 3 below still apply; skip steps 4 and 5).
    | voice / lip-sync / video / picture is bad, image is fine | `["video"]` | Same image, new Veo clip. |
    | voice is cut off, or the clip is too short | `["duration"]` with the next longer `duration` | If it is already the longest clip ({{hook.durations}} s), say the text is too long and offer to shorten it (`text`). |
    | poster appears at the wrong moment | `["poster_timing"]` | Reuses the image, clip and word timings. No Veo cost. Pass `poster_start`/`poster_end` for an exact time, or `poster_feedback` in the owner's words. |
-   | wrong body video | `["body"]` with `new_body` | Only re-joins hook and body. |
+   | wrong body video | `["body"]` with `new_body` | Only re-joins hook and body. Only for an ad not yet on Meta: a launched hook never gets another body. |
    | words on the image are wrong | `["thumbnail_text"]` with `new_thumbnail_text` | A new image, so a new Veo clip and everything after (the dialogue and clip length are kept). |
    | what she says is wrong (the dialogue) | `["spoken_text"]` with `new_spoken_text` | The image is kept; a new Veo clip, new timings. The words on the image stay as they were: ask whether they should change too (then add `thumbnail_text`). A different language is a new ad: use `create_ads`. |
 

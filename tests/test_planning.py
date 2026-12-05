@@ -13,21 +13,18 @@ from metaads.performance import AdSet, format_stats, hook_outcomes, image_share
 from metaads.planning import (Inputs, PlanningError, Planner, allocate, build_plan, launch_days_left, month_end,
                               next_midnight, project)
 
-BASE = load_settings().to_dict()
+BASE = copy.deepcopy(load_settings().to_dict())      # a copy: the loaded settings are cached and shared by all tests
 # test_planning tests the unconstrained baseline (all languages, merit-based format split)
 BASE["ad_planning"]["monthly_budget_inr"] = 200000
 BASE["ad_planning"].pop("languages", None)
 BASE["ad_planning"].pop("formats", None)
 BASE["ad_planning"].pop("gst_pct", None)
 NOW = datetime(2026, 11, 1, 14, 0, tzinfo=IST)               # 2pm: the next 06:00 IST start is 2 Nov -> 29 launch days
-DEFAULT_BODY = BASE["default_body"]
 
 
-def settings(tmp_path=None, **ad_planning) -> Settings:
+def settings(**ad_planning) -> Settings:
     data = copy.deepcopy(BASE)
     data["ad_planning"].update(ad_planning)
-    if tmp_path is not None:
-        data["paths"]["body_dir"] = str(tmp_path)
     return Settings(data)
 
 
@@ -35,14 +32,14 @@ S = settings()
 
 
 def adset(id="1", language="Hindi", active=True, budget=50000, spend=0.0, results=0, recent_spend=None,
-          recent_results=0.0, spend_today=0.0, last_raise=None, job_id=None, hook=None, made=0.0,
+          recent_results=0.0, spend_today=0.0, last_raise=None, hook=None, made=0.0,
           ad_format=None, body=None) -> AdSet:
     return AdSet(id, f"as {id}", language, active, budget, spend, results, recent_spend, recent_results, spend_today,
-                 last_raise, job_id, hook, made, ad_format, body)
+                 last_raise, hook, made, ad_format, body)
 
 
-def inputs(adsets=(), spent=0.0, now=NOW, used=(), bodies=None, videos=0, languages=("Hindi", "Tamil")) -> Inputs:
-    return Inputs(now, list(languages), spent, list(adsets), set(used), bodies or {}, videos)
+def inputs(adsets=(), spent=0.0, now=NOW, videos=0, languages=("Hindi", "Tamil")) -> Inputs:
+    return Inputs(now, list(languages), spent, list(adsets), videos)
 
 
 def test_money_conversions_round_trip():
@@ -197,7 +194,7 @@ def test_the_daily_video_cap_turns_the_extra_new_hooks_into_image_ads():
     plan = build_plan(inputs(videos=BASE["limits"]["daily_video_cap"] - 2), S)
     videos = sum(c["new_hook_video_ads"] for c in plan["campaigns"])
     images = sum(c["new_hook_image_ads"] for c in plan["campaigns"])
-    assert videos == 2 and videos + images == sum(c["new_hook_ads"] for c in plan["campaigns"]) == plan["new_ads_total"]
+    assert videos == 2 and videos + images == sum(c["new_ads"] for c in plan["campaigns"]) == plan["new_ads_total"]
     assert images > 0 and any("video cap" in n for n in plan["notes"])
 
 
@@ -259,15 +256,7 @@ def test_with_no_history_new_hooks_split_evenly_and_the_split_adds_up():
     v, i = _new_hook_formats(plan)
     assert plan["format_stats"]["video"]["decided"] == 0 and abs(v - i) <= 1
     for c in plan["campaigns"]:
-        assert c["new_hook_video_ads"] + c["new_hook_image_ads"] == c["new_hook_ads"] <= c["new_ads"]
-
-
-def test_proven_hook_ads_do_not_count_as_image_or_video_new_hooks():
-    win = adset(id="9", spend=3000, results=60, job_id="j1", hook=("hi", "the hook", "the hook"), ad_format="video")
-    plan = build_plan(inputs([win], bodies={"hi": [DEFAULT_BODY, "teal-darkmint-mintbox"]}), S)
-    hindi = next(c for c in plan["campaigns"] if c["language"] == "Hindi")
-    assert hindi["new_ads"] == hindi["new_hook_video_ads"] + hindi["new_hook_image_ads"] + sum(
-        len(h["bodies"]) for h in hindi["proven_hook_ads"])
+        assert c["new_hook_video_ads"] + c["new_hook_image_ads"] == c["new_ads"]
 
 
 def test_hook_outcomes_list_winners_and_recent_losers_with_both_texts():
@@ -284,51 +273,18 @@ def test_hook_outcomes_list_winners_and_recent_losers_with_both_texts():
     assert len(hook_outcomes([won] * 9, S, "Hindi", limit=3)["winners"]) == 3
 
 
-def test_proven_hooks_only_get_bodies_they_have_not_had():
-    bodies = [DEFAULT_BODY, "teal-darkmint-mintbox", "plum-darkcoral-coralbox"]
-    win = adset(id="9", spend=3000, results=60, job_id="j1", hook=("hi", "the hook", "the hook"))
-    used = {("hi", "the hook", "the hook", None), ("hi", "the hook", "the hook", "teal-darkmint-mintbox")}                # None = default body
-    plan = build_plan(inputs([win], bodies={"hi": bodies}, used=used), S)
-    hindi = next(c for c in plan["campaigns"] if c["language"] == "Hindi")
-    assert hindi["proven_hook_ads"] == [{"hook_job_id": "j1", "spoken_text": "the hook", "thumbnail_text": "the hook", "results": 60, "cpr_inr": 50.0,
-                                         "bodies": ["plum-darkcoral-coralbox"]}]
-    assert hindi["new_ads"] == hindi["new_hook_ads"] + 1
-    assert sum(c["new_ads"] for c in plan["campaigns"]) == plan["new_ads_total"]
-
-
 def test_a_winner_paused_later_for_fatigue_is_still_a_winner():
-    tired = adset(id="9", active=False, spend=9000, results=60, job_id="j1", hook=("hi", "h", "h"))        # cpr 150 when paused
+    tired = adset(id="9", active=False, spend=9000, results=60, hook=("hi", "h", "h"))        # cpr 150 when paused
     early_loser = adset(id="8", active=False, spend=300, results=3)                                     # paused before 50
-    plan = build_plan(inputs([tired, early_loser], bodies={"hi": ["x"]}), S)
-    hindi = next(c for c in plan["campaigns"] if c["language"] == "Hindi")
-    assert hindi["proven_hooks_known"] == 1
+    plan = build_plan(inputs([tired, early_loser]), S)
     p = (1 + 0.15 * 10) / (2 + 10)                                 # 1 win, 1 loser (paused at 300 before 50 results)
     assert plan["win_rate"] == pytest.approx(p, abs=1e-3)
     assert plan["expected_cost_per_new_ad_inr"] == pytest.approx((1 - p) * 300 + p * 3500, abs=0.01)
 
 
-def hook_history(*outcomes: str) -> list[AdSet]:
-    """One hook's ad sets oldest first: W = won (60 results), L = paused before 50, U = still running below 50."""
-    spec = {"W": dict(active=False, spend=3000, results=60), "L": dict(active=False, spend=200, results=1),
-            "U": dict(active=True, spend=100, results=5)}
-    return [adset(id=str(i), made=float(i), job_id=f"j{i}", hook=("hi", "h", "h"), **spec[o]) for i, o in enumerate(outcomes)]
-
-
-@pytest.mark.parametrize("outcomes,retired", [
-    ("W", False), ("WLL", False), ("WLLL", True),            # three failed remixes in a row after the win
-    ("WLLLW", False), ("WLLLWLL", False),                    # a later win resets the count
-    ("WLLU", False), ("WLLULL", True), ("WLULLU", True),     # a running, undecided ad set neither counts nor resets
-])
-def test_a_hook_is_retired_after_three_failed_remixes_in_a_row(outcomes, retired):
-    plan = build_plan(inputs(hook_history(*outcomes), bodies={"hi": ["x"]}), S)
-    hindi = next(c for c in plan["campaigns"] if c["language"] == "Hindi")
-    assert hindi["proven_hooks_known"] == (0 if retired else 1)
-    assert any("hook retired" in n for n in plan["notes"]) is retired
-
-
-def test_a_language_with_a_proven_hook_gets_a_bigger_share():
-    win = adset(id="9", spend=3000, results=60, job_id="j1", hook=("hi", "h", "h"))
-    plan = build_plan(inputs([win], bodies={"hi": ["x", "y"]}), S)
+def test_a_language_with_more_winning_hooks_gets_a_bigger_share():
+    win = adset(id="9", spend=3000, results=60, hook=("hi", "h", "h"))
+    plan = build_plan(inputs([win]), S)
     by = {c["language"]: c["new_ads"] for c in plan["campaigns"]}
     assert by["Hindi"] > by["Tamil"] and by["Hindi"] + by["Tamil"] == plan["new_ads_total"]
 
@@ -366,35 +322,30 @@ class FakeMeta:
 
 
 def test_planner_reads_three_times_and_links_ad_sets_to_their_hooks(tmp_path):
-    for stem in (DEFAULT_BODY, "teal-darkmint-mintbox"):
-        (tmp_path / "hi").mkdir(exist_ok=True)
-        (tmp_path / "hi" / f"{stem}.mp4").touch()
-    cfg = settings(tmp_path)
+    cfg = settings()
     store = JobStore(tmp_path / "jobs.db")
     _, (job_id,) = store.create_batch([{"language": "hi", "spoken_text": "winning hook", "thumbnail_text": "winning hook", "body": None}])
     store.upsert_meta_upload(job_id, adset_id="10")
     fake = FakeMeta()
     client = GraphClient.from_settings("tok", load_settings(), transport=httpx.MockTransport(fake), sleep=lambda x: None, backoff=0)
 
-    plan = Planner(cfg, client, "111", {"c-hi": "Hindi", "c-ta": "Tamil"}, store, clock=lambda: NOW).run()
+    planner = Planner(cfg, client, "111", {"c-hi": "Hindi", "c-ta": "Tamil"}, store, clock=lambda: NOW)
+    plan = planner.run()
 
     assert len(fake.reads) == 3
     assert any(r.get("action_attribution_windows") == '["7d_click"]' for r in fake.reads)     # daily results: same click window
     assert any('action_attribution_windows(["7d_click"])' in r.get("fields", "") for r in fake.reads)
     assert all(json.loads(r["filtering"])[0]["value"] == ["c-hi", "c-ta"] for r in fake.reads if "insights" in r["path"])
     assert plan["spent_this_month_inr"] == 5000 and plan["budget_left_inr"] == 195000     # c-other is not counted
-    hindi = next(c for c in plan["campaigns"] if c["language"] == "Hindi")
-    assert hindi["proven_hooks_known"] == 1
-    assert hindi["proven_hook_ads"] == [{"hook_job_id": job_id, "spoken_text": "winning hook", "thumbnail_text": "winning hook", "results": 60,
-                                         "cpr_inr": 50.0, "bodies": ["teal-darkmint-mintbox"]}]    # default body is taken
     assert plan["scaling_winners"][0]["adset"] == "Hindi winner"
+    assert [w["spoken_text"] for w in planner.hook_performance("hi")["winners"]] == ["winning hook"]
 
 
 def test_planner_refuses_before_any_call_when_the_budget_is_unset(tmp_path):
     fake = FakeMeta()
     client = GraphClient.from_settings("tok", load_settings(), transport=httpx.MockTransport(fake), sleep=lambda x: None, backoff=0)
     with pytest.raises(PlanningError):
-        Planner(settings(tmp_path, monthly_budget_inr=0), client, "111", {"c-hi": "Hindi"}, JobStore(tmp_path / "j.db")).run()
+        Planner(settings(monthly_budget_inr=0), client, "111", {"c-hi": "Hindi"}, JobStore(tmp_path / "j.db")).run()
     assert fake.reads == []
 
 

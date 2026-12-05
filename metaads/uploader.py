@@ -20,7 +20,7 @@ from typing import Any, Callable
 from . import hookfiles, media
 from .adaccount import campaign_env_var
 from .config import Settings, _resolve_path
-from .jobs import FORMAT_IMAGE, REVIEW_APPROVED, JobStore
+from .jobs import FORMAT_IMAGE, HOOK_REUSE_ERROR, REVIEW_APPROVED, JobStore
 from .locks import CPU_LOCK
 from .meta import (GraphClient, GraphError, ad_name, ad_op, ad_set_name, adset_op, build_adset_fields,
                    build_creative, build_image_creative, build_targeting, default_start_time, parse_start_time,
@@ -111,12 +111,27 @@ class MetaUploader:
             (done if row and row["ad_id"] else todo).append({**j, "meta": row})
         if not jobs:
             raise ValidationError("No finished ads to upload")
+        errors = self._reused_hooks(todo)
+        if errors:
+            raise ValidationError("; ".join(errors))
         if len(todo) > self.s.limits.max_meta_upload:
             raise ValidationError(f"At most {self.s.limits.max_meta_upload} ads per upload, got {len(todo)}")
         busy = [j["id"] for j in todo if j["id"] in self._active]
         if busy:
             raise ValidationError(f"Already being uploaded: {', '.join(busy)}")
         return todo, done, skipped
+
+    def _reused_hooks(self, todo: list[dict]) -> list[str]:
+        """Video ads that would put a hook on Meta with a second body: one launched earlier, or twice in this request."""
+        errors, bodies = [], {}
+        for j in todo:
+            if j["ad_format"] == FORMAT_IMAGE:
+                continue
+            hook, body = (j["language"], j["spoken_text"], j["thumbnail_text"]), j["body"] or self.s.default_body
+            if (self.store.reuses_launched_hook(*hook, body, self.s.default_body)
+                    or bodies.setdefault(hook, body) != body):
+                errors.append(f"{j['id']}: {HOOK_REUSE_ERROR}")
+        return errors
 
     # ---------- entry point ----------
     def submit(self, job_ids: list[str] | None = None, batch_id: str | None = None, chat_id: str | None = None,

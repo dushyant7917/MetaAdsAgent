@@ -6,9 +6,9 @@
                      forward cost per result being the recent one, so a rising CPR gets them paused in the replay
   cost of a new ad = (1-p)*loser_cost + p*winner_cost, p being the smoothed share of ad sets that became winners
   new ads          = (left - committed - reserve) / cost, the reserve being a share of the budget left, spread over the launch days (from the next 06:00 IST start
-                     to month end) and split per language into proven-hook ads (a winning hook on a body it has not
-                     had) and new-hook ads (a new hook text on the default body, as a video or an image ad: the
-                     format that has been winning gets more; one that has not won in ad_planning.format_give_up_after decided ad sets gets none)
+                     to month end) and split per language, a language with more winning hooks getting more. Every new ad
+                     has a new hook (on the default body), as a video or an image ad: the format that has been winning
+                     gets more; one that has not won in ad_planning.format_give_up_after decided ad sets gets none
 
 Meta calls per run: three reads (ad sets with lifetime insights, daily insights of the last days, this month's spend).
 Run `python -m metaads.planning` for the JSON; the plan_new_ads MCP tool returns the same.
@@ -26,10 +26,9 @@ from typing import Callable
 
 from .adaccount import (attribution_windows_param, fetch_adsets, get_all, insights_field, make_client, managed_account,
                         managed_rows, sum_action)
-from .bodies import available_bodies
 from .config import Settings
 from .jobrunner import bootstrap
-from .jobs import FORMAT_VIDEO, JobStore
+from .jobs import JobStore
 from .meta import GraphClient, IST, default_start_time
 from .money import paise_to_inr
 from .performance import (AdSet, format_reason, format_stats, hook_outcomes, image_share, is_win,
@@ -53,8 +52,6 @@ class Inputs:
     languages: list[str]                             # names of the managed campaigns' languages
     spent_mtd: float
     adsets: list[AdSet]
-    used_pairs: set[tuple[str, str, str, str | None]]     # (language code, spoken text, thumbnail text, body) already made
-    bodies: dict[str, list[str]]                     # language code -> available body stems
     videos_made_today: int
 
 
@@ -170,42 +167,6 @@ def allocate(total: int, weights: dict[str, float], rank: Callable[[str], object
     return out
 
 
-def failing_streak(history: list[AdSet], settings: Settings) -> int:
-    """Newest-first count of a hook's ad sets that were paused before reaching a win, until its latest win.
-    Ad sets still running below the win bar are undecided and neither count nor reset."""
-    streak = 0
-    for a in reversed(history):
-        if is_win(a, settings):
-            break
-        if not a.active:
-            streak += 1
-    return streak
-
-
-def proven_hooks(adsets: list[AdSet], language: str, settings: Settings) -> tuple[list[AdSet], list[AdSet]]:
-    """(reusable, retired): the best winning ad set of each hook of a language, lowest cost per result first.
-    A hook is retired once its latest `retire_hook_after_failures` decided ad sets in a row all failed."""
-    by_hook: dict[tuple[str, str, str], list[AdSet]] = {}
-    for a in sorted(adsets, key=lambda a: (a.made, a.id)):
-        if a.language == language and a.hook:
-            by_hook.setdefault(a.hook, []).append(a)
-    reusable, retired = [], []
-    for history in by_hook.values():
-        wins = [a for a in history if is_win(a, settings)]
-        if wins:
-            best = min(wins, key=lambda a: (a.cpr, a.id))
-            limit = settings.ad_planning.retire_hook_after_failures
-            (retired if failing_streak(history, settings) >= limit else reusable).append(best)
-    key = lambda a: (a.cpr, a.id)
-    return sorted(reusable, key=key), sorted(retired, key=key)
-
-
-def hook_candidates(winners: list[AdSet], inp: Inputs, default_body: str) -> list[tuple[AdSet, str]]:
-    """(winning ad set, body) pairs where that hook has not been made on that body yet."""
-    used = {(lang, spoken, thumbnail, body or default_body) for lang, spoken, thumbnail, body in inp.used_pairs}
-    return [(w, body) for w in winners for body in inp.bodies.get(w.hook[0], []) if (*w.hook, body) not in used]
-
-
 def inr(x: float) -> float:
     return round(x, 2)
 
@@ -259,53 +220,33 @@ def build_plan(inp: Inputs, settings: Settings) -> dict:
     if "languages" in cfg:
         wanted = [settings.languages[c] if c in settings.languages else c for c in cfg.languages]
         languages = [l for l in languages if l in wanted]
-    hooks = {lang: proven_hooks(inp.adsets, lang, settings) for lang in languages}
-    winners = {lang: reusable for lang, (reusable, _) in hooks.items()}
-    for lang, (_, retired) in hooks.items():
-        for w in retired:
-            notes.append(f"{lang}: hook retired, its last {cfg.retire_hook_after_failures} ad sets in a row were paused "
-                         f"before {cfg.performing_min_results} results: {w.hook[1]!r}")
-    candidates = {lang: hook_candidates(winners[lang], inp, settings.default_body) for lang in languages}
+    winning_hooks = {lang: len({a.hook for a in inp.adsets if a.language == lang and a.hook and is_win(a, settings)})
+                     for lang in languages}
     rank = language_rank(settings)
-    shares = allocate(total, {lang: 1 + len(winners[lang]) for lang in languages}, rank)
-
+    shares = allocate(total, {lang: 1 + winning_hooks[lang] for lang in languages}, rank)
     order = sorted(languages, key=lambda l: (-shares[l], rank(l)))
-    split = {}
-    for lang in order:
-        proven = min(len(candidates[lang]), round(cfg.exploit_share * shares[lang]))
-        split[lang] = (proven, shares[lang] - proven)
-    # New hooks come as video or image ads, split purely by win rate (a format that has not won at all is dropped:
-    # image_share). Rounded once over all languages, then spread by who has the most new hooks.
+    # Ads come as video or image ads, split purely by win rate (a format that has not won at all is dropped:
+    # image_share). Rounded once over all languages, then spread by who has the most new ads.
     stats = format_stats(inp.adsets, settings)
     share = image_share(stats, settings)
-    fresh_total = sum(fresh for _, fresh in split.values())
-    images = (allocate(round(fresh_total * share), {lang: fresh for lang, (_, fresh) in split.items() if fresh}, rank)
-              if fresh_total else {})
+    images = (allocate(round(total * share), {lang: n for lang, n in shares.items() if n}, rank) if total else {})
     video_room = max(0, settings.limits.daily_video_cap - inp.videos_made_today)
     campaigns_out, planned = [], 0
     for lang in order:
-        proven, fresh = split[lang]
+        count = shares[lang]
         image = images.get(lang, 0)
-        video = fresh - image
+        video = count - image
         if video > video_room and share == 0:                    # image ads do not win: fewer ads, not image ads for the sake of it
             notes.append(f"{lang}: {video - video_room} new hooks dropped, the daily video cap "
                          f"({settings.limits.daily_video_cap}) is reached and image ads have not won.")
-            fresh, video = fresh - (video - video_room), video_room
+            count, video = count - (video - video_room), video_room
         elif video > video_room:                                 # only videos cost a Veo call, and the day's cap is shared
             image, video = image + video - video_room, video_room
             notes.append(f"{lang}: some new hooks became image ads because of the daily video cap "
                          f"({settings.limits.daily_video_cap}).")
         video_room -= video
-        picked: dict[str, dict] = {}
-        for w, body in candidates[lang][:proven]:
-            entry = picked.setdefault(w.id, {"hook_job_id": w.job_id, "spoken_text": w.hook[1],
-                                             "thumbnail_text": w.hook[2], "results": w.results,
-                                             "cpr_inr": inr(w.cpr), "bodies": []})
-            entry["bodies"].append(body)
-        planned += proven + fresh
-        campaigns_out.append({"language": lang, "new_ads": proven + fresh, "proven_hook_ads": list(picked.values()),
-                              "new_hook_ads": fresh, "new_hook_video_ads": video, "new_hook_image_ads": image,
-                              "proven_hooks_known": len(winners[lang])})
+        planned += count
+        campaigns_out.append({"language": lang, "new_ads": count, "new_hook_video_ads": video, "new_hook_image_ads": image})
 
     paused = sorted((p for p in projections if p.paused_at), key=lambda p: p.paused_at)
     return {
@@ -366,9 +307,8 @@ class Planner:
                 f"{insights_field(self.s, f'spend,{rules.metric_field}')}")
 
     def _adset(self, language: str, row: dict, insight: dict, job: dict | None, last_raise: float | None,
-               recent_spend: float | None = None, recent_results: float = 0.0, spend_today: float = 0.0) -> AdSet:
-        """An ad set from its Meta row, its lifetime insight and the job behind it; the delivery of the last days is
-        only known to `collect`."""
+               recent_spend: float | None, recent_results: float, spend_today: float) -> AdSet:
+        """An ad set from its Meta row, its lifetime insight, the job behind it and its delivery of the last days."""
         rules = self.s.autopause
         return AdSet(
             id=str(row["id"]), name=row.get("name", ""), language=language, active=row.get("effective_status") == "ACTIVE",
@@ -376,28 +316,9 @@ class Planner:
             spend=float(insight.get("spend") or 0),
             results=sum_action(insight.get(rules.metric_field), rules.result_action_type),
             recent_spend=recent_spend, recent_results=recent_results, spend_today=spend_today, last_raise=last_raise,
-            job_id=job["job_id"] if job else None, hook=(job["language"], job["spoken_text"], job["thumbnail_text"]) if job else None,
+            hook=(job["language"], job["spoken_text"], job["thumbnail_text"]) if job else None,
             made=job["created"] if job else 0.0, ad_format=job["ad_format"] if job else None,
             body=job["body"] if job else None)
-
-    def hook_jobs_to_keep(self) -> set[str]:
-        """Video jobs whose work folder (the hook's image, clip, words, poster plan and hook video) must be kept:
-          - every winning job of a hook that is still reusable (not retired): a new ad on a proven hook is a redo of
-            one of them and reuses those files;
-          - every job whose ad set still runs below the win bar: its outcome is unknown and it may win days after the
-            upload. It stops being kept once its ad set is paused without winning.
-        Image ads are never kept: a proven image hook is made again as a new 9:16 hook image, nothing is reused.
-        One Meta read (the ad sets with their lifetime results); nothing else of `collect` is needed."""
-        jobs = {j["adset_id"]: j for j in self.store.uploaded_jobs()}
-        adsets = [self._adset(language, row, insight, jobs.get(str(row["id"])), None)
-                  for language, row, insight in managed_rows(
-                      fetch_adsets(self.client, self.account_id, self._adset_fields(), ADSET_STATUSES), self.campaigns)]
-        keep: set[str] = {a.job_id for a in adsets if a.job_id and a.active and not is_win(a, self.s)}
-        for language in set(self.campaigns.values()):
-            reusable_hooks = {a.hook for a in proven_hooks(adsets, language, self.s)[0]}
-            keep |= {a.job_id for a in adsets if a.language == language and a.hook in reusable_hooks and a.job_id
-                     and is_win(a, self.s)}
-        return {a.job_id for a in adsets if a.job_id in keep and a.ad_format == FORMAT_VIDEO}
 
     def collect(self, now: datetime) -> Inputs:
         rules = self.s.autopause
@@ -425,8 +346,6 @@ class Planner:
                 if full else 0.0,
                 spend_today=spend_today))
         return Inputs(now=now, languages=sorted(set(self.campaigns.values())), spent_mtd=sum(float(r.get("spend") or 0) for r in month), adsets=adsets,
-                      used_pairs=self.store.hook_body_pairs(),
-                      bodies={code: available_bodies(self.s, code) for code in self.s.languages},
                       videos_made_today=self.store.videos_made_today())
 
 

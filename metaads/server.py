@@ -67,7 +67,7 @@ def _new_ads_plan() -> dict:
 
 
 def ad_plans() -> AdPlans:
-    return AdPlans(S, pipeline().store, _new_ads_plan, pipeline(), redo(),
+    return AdPlans(S, pipeline().store, _new_ads_plan, pipeline(),
                    heartbeat=os.environ.get("HEALTHCHECK_URL_DAILY_PLAN", "").strip())
 
 
@@ -241,8 +241,7 @@ def plan_new_ads() -> dict:
 
     Use it when the owner asks how many new ads to make today, or how the monthly budget stands. It looks at the
     running ad sets (how much they will still spend before the pause rule stops them, which are winning and will be
-    raised) and returns, per language campaign: `proven_hook_ads` (a winning hook, by `hook_job_id`, to put on the
-    listed unused `bodies`) and `new_hook_ads` (a count of brand-new hooks on the default body), split into
+    raised) and returns, per language campaign: `new_ads` (a count of ads, each with a brand-new hook on the default body), split into
     `new_hook_video_ads` and `new_hook_image_ads` by which format has been winning (`format_stats`,
     `format_reason`). Also returns the budget figures, `at_risk_adsets`, `scaling_winners` and `notes`. Report these
     numbers; do not make up others.
@@ -275,28 +274,23 @@ def get_hook_performance(language: str | None = None) -> dict:
 @mcp.tool()
 def get_hook_brief() -> dict:
     """What to know before writing new hooks (read-only): the product and style rules, the owner's sample winning hooks
-    (`thumbnail_text` and `spoken_text` each), each language's script, the hooks already made per language (do not
-    repeat them) and the rule for Hindi translations."""
+    (`thumbnail_text` and `spoken_text` each), the language to write in (`write_in`), how many hooks, and the hooks
+    already made or proposed (do not repeat them)."""
     return ad_plans().hook_brief()
 
 
 @mcp.tool()
-def propose_ad_plan(new_hooks: list[dict[str, Any]], proven_glosses: list[dict[str, Any]] | None = None) -> dict:
+def propose_ad_plan(new_hooks: list[dict[str, Any]]) -> dict:
     """Store today's ad plan and get the message to send the owner. Creates no ads, spends nothing.
 
-    It runs the budget plan itself; write exactly as many new hooks per language and ad_format as `plan_new_ads`
-    shows in `new_hook_video_ads` and `new_hook_image_ads`.
-    new_hooks: [{language, ad_format ("video"|"image"), spoken_text, thumbnail_text?, spoken_hindi?, thumbnail_hindi?}]
-      Texts are in the language's own script (English product words stay in Latin letters). thumbnail_text defaults to
-      spoken_text. For every language except Hindi give spoken_hindi, and thumbnail_hindi when the thumbnail text
-      differs from the spoken text: the owner's Hindi translation, for the message only.
-    proven_glosses: [{hook_job_id, spoken_hindi, thumbnail_hindi?}] for each winning hook (`proven_hook_ads`) of a
-      language other than Hindi.
+    new_hooks: [{spoken_text, thumbnail_text?, ad_format? ("video" default | "image")}], as many as `get_hook_brief`
+      says in `hooks_to_write`, all new, written only in the `write_in` language (English product words stay in Latin
+      letters). thumbnail_text defaults to spoken_text. Do not translate them: the owner picks the languages later.
     Returns {proposed: true, plan_id, message}: send `message` to the owner exactly as it is. If proposed is false and
-    `errors` is given, fix those hooks and call again; `expected_new_hooks` shows the counts needed.
+    `errors` is given, fix those hooks and call again; `expected_hooks` shows how many video and image hooks are needed.
     """
     try:
-        return ad_plans().propose(new_hooks, proven_glosses)
+        return ad_plans().propose(new_hooks)
     except RuntimeError as e:                    # PlanningError, GraphError and missing .env values
         return {"proposed": False, "error": str(e)}
 
@@ -312,9 +306,8 @@ def get_ad_plan() -> dict:
 def revise_ad_plan(plan_id: str, replace: list[dict[str, Any]] | None = None, remove: list[int] | None = None) -> dict:
     """Change a waiting plan as the owner asked, then show them the returned `message` (the plan still waits).
 
-    replace: [{n, spoken_text?, thumbnail_text?, spoken_hindi?, thumbnail_hindi?}] new texts for the new-hook item #n
-      (the Hindi translations of changed texts are needed for languages other than Hindi). remove: item numbers to drop.
-    Ads cannot be added (that would change the budget); winning-hook items can only be dropped."""
+    replace: [{n, spoken_text?, thumbnail_text?}] new texts for hook #n, in the plan's language.
+    remove: hook numbers to drop."""
     try:
         return ad_plans().revise(plan_id, replace, remove)
     except (AdPlanError, RuntimeError) as e:
@@ -322,11 +315,18 @@ def revise_ad_plan(plan_id: str, replace: list[dict[str, Any]] | None = None, re
 
 
 @mcp.tool()
-def approve_ad_plan(plan_id: str) -> dict:
-    """Make the ads of the plan. Call this ONLY after the owner clearly approved this plan. It costs money (image and
-    Veo calls) but uploads nothing: each finished ad then waits for the owner's own decision (ad-review skill)."""
+def approve_ad_plan(plan_id: str, ads: list[dict[str, Any]], over_budget_ok: bool = False) -> dict:
+    """Make the ads the owner picked from the plan. Call this ONLY after the owner said which hooks in which languages.
+    It costs money (image and Veo calls) but uploads nothing: each finished ad then waits for the owner's own decision
+    (ad-review skill).
+
+    ads: [{n, language, spoken_text?, thumbnail_text?}], one per hook and language, only those the owner named. For a
+      language other than the plan's give your translation of hook #n in that language's own script (thumbnail_text
+      too when the hook's thumbnail differs from its dialogue).
+    over_budget_ok: true only after this returned `needs_confirmation` and the owner then said yes.
+    """
     try:
-        return ad_plans().approve(plan_id)
+        return ad_plans().approve(plan_id, ads, over_budget_ok)
     except (AdPlanError, RuntimeError) as e:
         return {"approved": False, "error": str(e)}
 

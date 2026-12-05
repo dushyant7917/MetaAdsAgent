@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the Hermes cron job that plans the next launch's ads every day at schedules.daily_plan_ist (config/settings.yaml, IST) and sends the plan to the owner on
-# Telegram for approval (skill ad-daily-plan). The job only plans: nothing is made until the owner approves in the chat.
+# Telegram (skill ad-daily-plan). The job only plans: nothing is made until the owner replies with hooks and languages.
 # Safe to re-run: the job of the same name is replaced. Skill, tool and config changes need no reinstall; run
 # scripts/redeploy.sh after changing the skill text.
 #   scripts/install_daily_plan_cron.sh           install (or replace) the job

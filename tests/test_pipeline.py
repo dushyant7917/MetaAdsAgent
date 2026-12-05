@@ -273,7 +273,7 @@ def test_an_old_database_with_one_text_column_gets_both_new_ones(tmp_path):
     store = JobStore(db)
     job = store.get_job("j")
     assert (job["spoken_text"], job["thumbnail_text"], job["ad_format"]) == ("old words", "old words", "video")
-    assert "text" not in job and store.hook_body_pairs() == {("hi", "old words", "old words", None)}
+    assert "text" not in job and store.known_hooks("hi") == [{"language": "hi", "spoken_text": "old words", "thumbnail_text": "old words"}]
 
 
 def test_retry_resumes_without_repeating_the_image_step(env):

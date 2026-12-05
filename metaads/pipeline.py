@@ -17,7 +17,7 @@ from typing import Any, Callable
 from . import hookfiles, media
 from .bodies import body_folder
 from .config import Settings, load_settings
-from .jobs import FORMAT_IMAGE, FORMAT_VIDEO, REVIEW_PENDING, JobStore
+from .jobs import FORMAT_IMAGE, FORMAT_VIDEO, HOOK_REUSE_ERROR, REVIEW_PENDING, JobStore
 from .locks import CPU_LOCK
 from .imagegen import IMAGE_AD, IMAGE_REPORTER
 from .media import PosterWindow
@@ -156,8 +156,13 @@ class Pipeline:
         duration = item.get("duration")
         if duration is not None and duration not in self.s.hook.durations:
             raise ValidationError(f"Duration must be one of {self.s.hook.durations}")
+        self.check_new_hook(lang, spoken_text, thumbnail_text, body.stem)
         return {"language": lang, "spoken_text": spoken_text, "thumbnail_text": thumbnail_text, "body": body.stem,
                 "duration": duration, "ad_format": FORMAT_VIDEO}
+
+    def check_new_hook(self, language: str, spoken_text: str, thumbnail_text: str, body: str | None) -> None:
+        if self.store.reuses_launched_hook(language, spoken_text, thumbnail_text, body, self.s.default_body):
+            raise ValidationError(f"Body {body}: {HOOK_REUSE_ERROR}")
 
     # ---------- submit / resume ----------
     def submit(self, items: list[dict[str, Any]], chat_id: str | None = None, background: bool = True,

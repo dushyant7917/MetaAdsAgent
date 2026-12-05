@@ -240,3 +240,19 @@ def _wait(p, done):
     while not p.status(done["batch_id"])["finished"] and time.time() < end:
         time.sleep(0.2)
     assert p.status(done["batch_id"])["done"] == 1
+
+
+def test_a_hook_that_is_on_meta_is_never_used_again_with_another_body(env):
+    _, p, _, job, rp = _made(env)
+    early = rp.plan(job, ["body"], new_body="teal")                          # not launched yet: the body may still change
+    p.store.upsert_meta_upload(job, adset_id="as1", ad_id="ad1")
+    with pytest.raises(ValidationError, match="already on Meta"):
+        rp.approve(early["plan_id"])                                        # planned before the launch: still refused
+    assert p.store.get_redo_plan(early["plan_id"])["status"] == "pending" and len(p.store.recent_jobs(10)) == 1
+    with pytest.raises(ValidationError, match="already on Meta"):
+        rp.plan(job, ["body"], new_body="teal")
+    with pytest.raises(ValidationError, match="already on Meta"):
+        p.submit([dict(HI, body="teal")], background=False)
+    assert rp.plan(job, ["poster_timing"])["plan_id"]                        # the same hook and body can still be fixed
+    assert p.submit([{**HI, "spoken_text": "Ek naya hook", "body": "teal"}], background=False)
+

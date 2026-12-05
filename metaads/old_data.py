@@ -7,16 +7,12 @@ file). They go when
 They stay while the ad is being made, awaits your approve/drop/redo, is being uploaded, or has a redo plan waiting for
 your answer (for `discarded_keep_days` at most). Ads that are approved but not uploaded yet stay too.
 Nothing is stored twice (see metaads.hookfiles): the hook files (image, clip, words, poster plan, hook video) live in the
-work folder of the ad that made them and later ads on the same hook only point to them, so a work folder holds hook
-data and nothing else. The one exception to the rules above is that hook data:
-  - while the ad's hook is a winner that is not retired (ad_planning.retire_hook_after_failures), and
-  - while the ad's ad set still runs below the win bar: its outcome is unknown and it may win days after the upload.
-It goes once the ad set is paused without winning, or its hook is retired. A work folder also stays while any ad that is
-still wanted reuses hook files from it, and a file two ads share stays while either is wanted. Everything else of the
-ad (the finished ad, older copies and leftovers in a kept folder) goes like any other. Image ads keep nothing: a proven
-image hook is made again as a new 9:16 image. Finding the ads to keep is ONE Meta read
-(metaads.planning.Planner.hook_jobs_to_keep), made only when something is due; if it fails nothing is deleted.
-The database rows are never deleted: the jobs table keeps every hook text and hook-body pair from being repeated.
+work folder of the ad that made them and a redo only points to them, so a work folder holds hook data and nothing else.
+The one exception to the rules above: a work folder stays while any ad that is still wanted reuses hook files from it,
+and a file two ads share stays while either is wanted. Everything else of the ad (the finished ad, older copies and
+leftovers in a kept folder) goes like any other. How an ad performed on Meta plays no part: a launched hook is never
+used for another ad, so the job does not read Meta.
+The database rows are never deleted: the jobs table keeps every hook text from being repeated.
 The body and poster demo videos are never touched. Files no ad points to are the business of metaads.orphan_data.
 Run it with `python -m metaads.old_data` (dry run) or `... --apply` (deletes for real);
 scripts/install_old_data_cleanup_timer.sh schedules it.
@@ -32,13 +28,10 @@ from datetime import timedelta
 from typing import Any, Callable
 
 from . import hookfiles, jobrunner
-from .adaccount import make_client, managed_account
 from .config import Settings
 from .diskfiles import Deleted, Refused, job_files, path_key, remove, report_text, size_of
 from .jobs import REVIEW_DROPPED, REVIEW_PENDING, REVIEW_REDONE, JobStore
-from .meta import GraphClient
 from .notify import Notifier, TelegramNotifier
-from .planning import Planner
 
 log = logging.getLogger("metaads.old_data")
 
@@ -84,9 +77,8 @@ def expiry(job: dict[str, Any], pending_redo: set[str], now: float, cfg: Setting
 
 
 class OldDataCleaner:
-    def __init__(self, settings: Settings, store: JobStore, keep_jobs: Callable[[], set[str]],
-                 clock: Callable[[], float] = time.time):
-        self.s, self.store, self.keep_jobs, self.clock = settings, store, keep_jobs, clock
+    def __init__(self, settings: Settings, store: JobStore, clock: Callable[[], float] = time.time):
+        self.s, self.store, self.clock = settings, store, clock
         self.rules = settings.old_data
 
     def run(self, apply: bool) -> RunResult:
@@ -107,13 +99,12 @@ class OldDataCleaner:
                 due.append((job, reason, files))
         if not due:
             return out
-        keep = self.keep_jobs()                                          # raises when Meta cannot be read: nothing is deleted
         # Due files that still stay: every file of an ad that is still wanted (a redo that keeps the image shares the
-        # file with the ad it came from), and the work folders that hold hook files of an ad still wanted or to keep
-        # (a later ad reuses hook files of an earlier ad's folder, never a copy).
+        # file with the ad it came from), and the work folders that hold hook files of an ad still wanted (a redo reuses
+        # hook files of an earlier ad's folder, never a copy).
         protected = {path_key(p) for job in wanted for p in job_files(self.s, job)}
         hook_folders = set()
-        for job in [*wanted, *(by_id[i] for i in keep if i in by_id)]:
+        for job in wanted:
             try:
                 hook_folders |= {earlier["id"] for earlier in hookfiles.chain(job, by_id.__getitem__)}
             except KeyError:
@@ -142,14 +133,10 @@ class OldDataCleaner:
         return out
 
 
-def run_job(settings: Settings, make_client: Callable[[], GraphClient], notifier: Notifier, environ, store: JobStore,
-            apply: bool, heartbeat: str, clock: Callable[[], float] = time.time) -> int:
-    def keep_jobs() -> set[str]:
-        account_id, campaigns = managed_account(settings, environ)
-        return Planner(settings, make_client(), account_id, campaigns, store).hook_jobs_to_keep()
-
+def run_job(settings: Settings, notifier: Notifier, store: JobStore, apply: bool, heartbeat: str,
+            clock: Callable[[], float] = time.time) -> int:
     return jobrunner.run_job(
-        LABEL, heartbeat, notifier, lambda: OldDataCleaner(settings, store, keep_jobs, clock).run(apply),
+        LABEL, heartbeat, notifier, lambda: OldDataCleaner(settings, store, clock).run(apply),
         summary=lambda r: f"checked {r.checked} ads, due {len(r.due)}, deleted {len(r.deleted)}, "
                           f"hook work folders kept {r.kept_hook_folders}, errors {len(r.errors)}",
         report=lambda r: report_text(LABEL, r.deleted if apply else r.due, r.errors, apply, settings))
@@ -160,8 +147,8 @@ def main(argv: list[str] | None = None) -> int:
         argv, label="old data", description="Delete the files of ads that were uploaded, dropped or failed long enough ago.",
         apply_help="really delete (default: dry run, only report)", lock_name="old_data.lock",
         heartbeat_env="HEALTHCHECK_URL_OLD_DATA_CLEANUP",
-        run=lambda settings, apply, heartbeat: run_job(settings, lambda: make_client(settings), TelegramNotifier.from_env(),
-                                                       os.environ, JobStore(settings.paths.db), apply, heartbeat))
+        run=lambda settings, apply, heartbeat: run_job(settings, TelegramNotifier.from_env(), JobStore(settings.paths.db),
+                                                       apply, heartbeat))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ A video ad is built in a fixed order and every stage feeds the next one:
 The first five stages make the hook (HOOK_FILES, in the job's work folder work_dir/<job id>/). The last one joins the
 hook and a body video into the final ad, which is the only file that is unique to an ad: it goes straight to ads_dir.
 
-A redo or a new ad on a proven hook reuses the hook files of an earlier ad without copying them: the new job stores
+A redo reuses the hook files of an earlier ad without copying them: the new job stores
 `redo_of` (the earlier ad) and `reused_stages` (how many leading stages it takes from it). Stage i of a job is a file of
 its own folder when i >= reused_stages, else the same stage of `redo_of`, which may itself reuse from its own `redo_of`.
 """

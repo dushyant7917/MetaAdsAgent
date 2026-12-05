@@ -22,7 +22,6 @@ class AdSet:
     recent_results: float           # per day, same days
     spend_today: float
     last_raise: float | None        # epoch of the last increase by metaads.budget
-    job_id: str | None              # the job whose ad this is, when this tool made it
     hook: tuple[str, str, str] | None    # (language code, spoken text, thumbnail text)
     made: float = 0.0               # epoch the ad was made, to order a hook's ad sets
     ad_format: str | None = None    # video | image, from the job behind the ad set (None: not made by this tool)

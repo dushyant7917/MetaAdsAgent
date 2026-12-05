@@ -57,5 +57,5 @@ ask. Otherwise just go.
 
 ## Building blocks (only for specific requests)
 `generate_image` (`thumbnail_text`, 9:16, or 4:5 with `image_ad`), `generate_video` (`spoken_text`), `transcribe_words`,
-`plan_poster_window`, `render_hook`, `merge_ad` exist for redoing one step, for example re-merging a hook with another body. Use them only when the owner
+`plan_poster_window`, `render_hook`, `merge_ad` exist for redoing one step, for example re-merging an ad. Use them only when the owner
 asks for that; otherwise use `create_ads`.

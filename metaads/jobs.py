@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS budget_increases (
 CREATE INDEX IF NOT EXISTS budget_increases_adset ON budget_increases (adset_id, ts);
 """
 
+HOOK_REUSE_ERROR = "this hook is already on Meta, so it is not used again with another body; a new ad needs a new hook"
+
 META_FIELDS = {"upload_id", "status", "stage", "error", "video_id", "image_hash", "adset_id", "ad_id"}
 # What the owner decided about a finished ad: None = not part of the review loop, else one of REVIEW_STATES.
 REVIEW_PENDING, REVIEW_APPROVED, REVIEW_DROPPED, REVIEW_REDONE = "pending", "approved", "dropped", "redone"
@@ -256,10 +258,6 @@ class JobStore:
                       (plan_id, time.time(), launch_day, PLAN_PENDING, json.dumps(items, ensure_ascii=False),
                        json.dumps(summary, ensure_ascii=False)))
 
-    def supersede_pending_ad_plans(self) -> None:
-        with closing(self._conn()) as c, c:
-            c.execute("UPDATE ad_plans SET status=? WHERE status=?", (PLAN_SUPERSEDED, PLAN_PENDING))
-
     @staticmethod
     def _ad_plan(row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
@@ -299,20 +297,32 @@ class JobStore:
         with closing(self._conn()) as c:
             return [dict(r) for r in c.execute(sql, args).fetchall()]
 
-    # ---- what the planner needs to tell winning hooks from fresh ones
-    def uploaded_jobs(self) -> list[dict[str, Any]]:
-        """Jobs that have an ad set on Meta: job id, language code, both hook texts, body (None = default), format,
-        made-at time and ad set id."""
+    def proposed_hooks(self) -> list[str]:
+        """Spoken texts of the hooks of every ad plan, newest first, whether or not they were made into ads."""
         with closing(self._conn()) as c:
-            rows = c.execute("SELECT j.id AS job_id, j.language, j.spoken_text, j.thumbnail_text, j.body, j.ad_format, "
-                             "j.created, u.adset_id FROM jobs j "
+            rows = c.execute("SELECT items FROM ad_plans ORDER BY created DESC").fetchall()
+        return list(dict.fromkeys(i["spoken_text"] for r in rows for i in json.loads(r["items"])))
+
+    # ---- the hooks behind the ad sets on Meta
+    def uploaded_jobs(self) -> list[dict[str, Any]]:
+        """Jobs that have an ad set on Meta: language code, both hook texts, body (None = default), format, made-at
+        time and ad set id."""
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT j.language, j.spoken_text, j.thumbnail_text, j.body, j.ad_format, j.created, u.adset_id "
+                             "FROM jobs j "
                              "JOIN meta_uploads u ON u.job_id = j.id WHERE u.adset_id IS NOT NULL").fetchall()
         return [dict(r) for r in rows]
 
-    def hook_body_pairs(self) -> set[tuple[str, str, str, str | None]]:
-        """(language code, spoken text, thumbnail text, body) of every video ad ever made that did not fail: pairs not
-        to repeat. Image ads are left out: no body video was ever made with their hook."""
+    def reuses_launched_hook(self, language: str, spoken_text: str, thumbnail_text: str, body: str | None,
+                             default_body: str) -> bool:
+        """True when this hook is on Meta or on its way there, but never with this body: such an ad is not made (every
+        new ad has a new hook). A body of None is the default body. An upload counts from the moment it is queued: its
+        ad set is only created after the videos are processed."""
         with closing(self._conn()) as c:
-            rows = c.execute("SELECT language, spoken_text, thumbnail_text, body FROM jobs "
-                             "WHERE status != 'failed' AND ad_format = ?", (FORMAT_VIDEO,)).fetchall()
-        return {(r["language"], r["spoken_text"], r["thumbnail_text"], r["body"]) for r in rows}
+            rows = c.execute("SELECT j.body FROM jobs j JOIN meta_uploads u ON u.job_id = j.id "
+                             "WHERE (u.adset_id IS NOT NULL OR u.status IN ('queued', 'running')) "
+                             "AND j.language = ? AND j.spoken_text = ? AND j.thumbnail_text = ?",
+                             (language, spoken_text, thumbnail_text)).fetchall()
+        launched = {r["body"] or default_body for r in rows}
+        return bool(launched) and (body or default_body) not in launched
+

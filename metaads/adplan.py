@@ -1,17 +1,18 @@
-"""The daily ad plan: how many ads, which hooks, shown to the owner as ONE message and made only after they approve.
+"""The daily ad plan: new hooks written in the owner's language, shown as ONE message; the owner replies with the
+languages each hook is to be made in.
 
-The counts (per language, video / image / proven hook on a new body) come from metaads.planning, never from the LLM.
-The LLM (Hermes) only writes the texts of the new hooks and their Hindi translations; `propose` checks them against
-the counts, the language's script, duplicates and the sample hooks. The plan lives in the jobs database (table
-ad_plans), not in a chat, so the owner's reply is handled correctly whatever session it arrives in.
+Every ad of a plan has a new hook (a winning hook is never reused here). The LLM (Hermes) writes
+ad_planning.daily_hooks hooks in ad_planning.plan_language; `propose` checks their number, video / image split, script
+and duplicates. How many ads the budget affords comes from metaads.planning, never from the LLM. The plan lives in the
+jobs database (table ad_plans), not in a chat, so the owner's reply is handled correctly whatever session it arrives in.
 
-Approving creates the ads exactly like the owner asking for them: new hooks through `Pipeline.submit` (in batches of
-at most limits.max_batch_items, review pending) and each winning hook on its new body through a redo plan. The finished
-ads then wait for the owner's decision as usual (see the ad-review skill); nothing is uploaded here.
+`approve` takes the owner's picks (hook number + language, one pair per ad) with the LLM's translations and creates the
+ads through `Pipeline.submit` (in batches of at most limits.max_batch_items, review pending). More ads than the budget
+affords are made only after the owner confirms. The finished ads then wait for the owner's decision as usual (see the
+ad-review skill); nothing is uploaded here.
 """
 from __future__ import annotations
 
-import logging
 import unicodedata
 import uuid
 from dataclasses import dataclass
@@ -24,11 +25,6 @@ from .jobs import FORMAT_IMAGE, FORMAT_VIDEO, PLAN_APPROVED, PLAN_PENDING, PLAN_
 from .messages import PLAN, blocks, entry, headline, lines
 from .meta import IST
 from .pipeline import Pipeline, ValidationError
-from .redo import RedoPlanner
-
-log = logging.getLogger("metaads.adplan")
-
-NEW_HOOK, PROVEN_HOOK = "new_hook", "proven_hook"
 
 
 class AdPlanError(ValueError):
@@ -46,158 +42,108 @@ class AdPlans:
     store: JobStore
     plan_new_ads: Callable[[], dict]            # metaads.planning's plan (raises RuntimeError when Meta is unreachable)
     pipeline: Pipeline
-    redo: RedoPlanner
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     heartbeat: str = ""                         # healthchecks.io URL: pinged when a plan was made, /fail when Meta failed
 
     # ---------- for the hook writer ----------
     def hook_brief(self) -> dict[str, Any]:
-        """What to write and what already exists: the brief and sample hooks, each language's script, the hooks
-        already made (newest first), and the rule for Hindi translations."""
+        """What to write and what already exists: the brief and sample hooks, the plan's language and script, and the
+        hooks already made or proposed (newest first)."""
         cfg = self.s.ad_planning
+        code = cfg.plan_language
         return {
             "brief": load_product()["hook_brief"],
-            "languages": self.s.languages.to_dict(),
-            "scripts": self.s.language_scripts.to_dict(),
+            "write_in": {"language": code, "name": self.s.languages[code], "script": self.s.language_scripts[code]},
+            "hooks_to_write": cfg.daily_hooks,
             "min_native_words": cfg.min_native_words,
-            "recent_hooks": {code: self.store.known_hooks(code, cfg.recent_hooks_limit) for code in self.s.languages},
-            "hindi_translation_rule": f"Every text of a language other than {self.s.languages[cfg.gloss_language]} needs "
-                                      f"its {self.s.languages[cfg.gloss_language]} translation (spoken_hindi, and "
-                                      f"thumbnail_hindi when the thumbnail text differs from the spoken text). It is "
-                                      f"for the owner's DM only and never goes into an ad.",
+            "already_made": self.store.known_hooks(code, cfg.recent_hooks_limit),
+            "already_proposed": self.store.proposed_hooks()[:cfg.recent_hooks_limit],
         }
 
     # ---------- propose ----------
-    def propose(self, new_hooks: list[dict], proven_glosses: list[dict] | None = None) -> dict[str, Any]:
-        """Check the written hooks against today's plan, store the plan and return the message for the owner.
+    def propose(self, new_hooks: list[dict]) -> dict[str, Any]:
+        """Check the written hooks, store the plan and return the message for the owner.
 
-        new_hooks: [{language, ad_format, spoken_text, thumbnail_text?, spoken_hindi?, thumbnail_hindi?}], exactly as
-          many per language and format as the plan asks for.
-        proven_glosses: [{hook_job_id, spoken_hindi, thumbnail_hindi?}] for the winning hooks of non-Hindi languages.
+        new_hooks: [{spoken_text, thumbnail_text?, ad_format?}] in the plan's language, exactly ad_planning.daily_hooks
+        of them, split into video and image as the budget plan splits its new ads.
         """
         try:
             plan = self.plan_new_ads()
         except RuntimeError:
             ping(self.heartbeat, "/fail", self.s)
             raise
-        code_of = {name: code for code, name in self.s.languages.items()}
-        wanted = {(code_of[c["language"]], fmt): c[key] for c in plan["campaigns"]
-                  for fmt, key in ((FORMAT_VIDEO, "new_hook_video_ads"), (FORMAT_IMAGE, "new_hook_image_ads"))}
-        if plan["new_ads_total"] == 0:
-            self.store.supersede_pending_ad_plans()                 # an older plan would no longer fit the budget
-            ping(self.heartbeat, settings=self.s)                    # the run did its job: there is nothing to plan
-            return {"proposed": False, "message": self._nothing_message(plan), "notes": plan["notes"]}
-
+        wanted = self._format_split(plan)
         errors: list[str] = []
-        supplied: dict[tuple[str, str], int] = {}
         items: list[dict] = []
         for h in new_hooks:
             item, problems = self._new_hook(h)
             errors += problems
             if item:
-                key = (item["language"], item["ad_format"])
-                supplied[key] = supplied.get(key, 0) + 1
                 items.append(item)
-        for key in sorted(set(wanted) | set(supplied)):
-            if supplied.get(key, 0) != wanted.get(key, 0):
-                errors.append(f"{self.s.languages[key[0]]} {key[1]} hooks: the plan needs {wanted.get(key, 0)}, "
-                              f"got {supplied.get(key, 0)}")
-        errors += self._duplicates(items)
-
-        glosses = {g["hook_job_id"]: g for g in proven_glosses or []}
-        proven: list[dict] = []
-        for c in plan["campaigns"]:
-            code = code_of[c["language"]]
-            for entry in c["proven_hook_ads"]:
-                for body in entry["bodies"]:
-                    item = {"kind": PROVEN_HOOK, "ad_format": FORMAT_VIDEO, "language": code, "body": body,
-                            "hook_job_id": entry["hook_job_id"], "spoken_text": entry["spoken_text"],
-                            "thumbnail_text": entry["thumbnail_text"], "results": entry["results"],
-                            "cpr_inr": entry["cpr_inr"], **self._glosses(glosses.get(entry["hook_job_id"]))}
-                    errors += self._gloss_problems(item, f"winning hook of {entry['hook_job_id']}")
-                    proven.append(item)
+        supplied = {fmt: sum((h.get("ad_format") or FORMAT_VIDEO) == fmt for h in new_hooks) for fmt in wanted}
+        errors += [f"{fmt} hooks: the plan needs {n}, got {supplied[fmt]}" for fmt, n in wanted.items() if supplied[fmt] != n]
+        errors += self._duplicates(items, earlier=self.store.proposed_hooks())
         if errors:
-            return {"proposed": False, "errors": sorted(set(errors)),
-                    "expected_new_hooks": {f"{self.s.languages[c]} {f}": n for (c, f), n in sorted(wanted.items())}}
+            return {"proposed": False, "errors": sorted(set(errors)), "expected_hooks": wanted}
 
-        position = {code_of[c["language"]]: n for n, c in enumerate(plan["campaigns"])}
-        items = proven + items
-        items.sort(key=lambda i: (position[i["language"]], i["kind"] != PROVEN_HOOK, i["ad_format"] != FORMAT_VIDEO))
         for n, item in enumerate(items, 1):
             item["n"] = n
         plan_id = "p" + uuid.uuid4().hex[:6]
         summary = {k: plan[k] for k in ("launch_day", "budget_left_inr", "monthly_budget_inr",
                                         "expected_cost_per_new_ad_inr", "format_reason", "notes")}
+        summary["affordable_ads"] = plan["new_ads_total"]
         self.store.create_ad_plan(plan_id, plan["launch_day"], items, summary)
         ping(self.heartbeat, settings=self.s)
         return {"proposed": True, "plan_id": plan_id, "message": self.render(self.store.get_ad_plan(plan_id))}
 
+    def _format_split(self, plan: dict) -> dict[str, int]:
+        """How many of the daily hooks are video and image ads: the shares of the budget plan's new hooks, or the first
+        of ad_planning.formats when it plans none."""
+        count = self.s.ad_planning.daily_hooks
+        video, image = (sum(c[key] for c in plan["campaigns"]) for key in ("new_hook_video_ads", "new_hook_image_ads"))
+        if video + image:
+            images = round(count * image / (video + image))
+        else:
+            images = count if self.s.ad_planning.get("formats", [FORMAT_VIDEO])[0] == FORMAT_IMAGE else 0
+        return {FORMAT_VIDEO: count - images, FORMAT_IMAGE: images}
+
     def _new_hook(self, h: dict) -> tuple[dict | None, list[str]]:
-        code = (h.get("language") or "").strip().lower()
         fmt = h.get("ad_format") or FORMAT_VIDEO
         spoken = (h.get("spoken_text") or "").strip()
         thumbnail = (h.get("thumbnail_text") or "").strip() or spoken
-        label = f"{code or '?'} {fmt} hook {spoken[:self.s.messages.hook_label_chars]!r}"
+        label = f"{fmt} hook {spoken[:self.s.messages.hook_label_chars]!r}"
         errors = []
-        if code not in self.s.languages:
-            return None, [f"{label}: unknown language {code!r}"]
         if fmt not in (FORMAT_VIDEO, FORMAT_IMAGE):
             errors.append(f"{label}: ad_format must be video or image")
         if not spoken:
             return None, errors + [f"{label}: spoken_text is empty"]
-        item = {"kind": NEW_HOOK, "ad_format": fmt, "language": code, "body": None, "hook_job_id": None,
-                "spoken_text": spoken, "thumbnail_text": thumbnail, **self._glosses(h)}
-        errors += self._script_problems(item, label) + self._gloss_problems(item, label)
+        item = {"ad_format": fmt, "spoken_text": spoken, "thumbnail_text": thumbnail}
+        errors += self._script_problems(item, self.s.ad_planning.plan_language, label)
         return (item if not errors else None), errors
 
-    @staticmethod
-    def _glosses(h: dict | None) -> dict[str, str]:
-        h = h or {}
-        return {"spoken_hindi": (h.get("spoken_hindi") or "").strip(), "thumbnail_hindi": (h.get("thumbnail_hindi") or "").strip()}
-
-    def _script_problems(self, item: dict, label: str) -> list[str]:
-        script, need = self.s.language_scripts[item["language"]], self.s.ad_planning.min_native_words
+    def _script_problems(self, texts: dict, language: str, label: str) -> list[str]:
+        script, need = self.s.language_scripts[language], self.s.ad_planning.min_native_words
         errors = []
-        if native_words(item["spoken_text"], script) < need:
+        if native_words(texts["spoken_text"], script) < need:
             errors.append(f"{label}: the spoken text needs at least {need} words in {script.title()} script")
-        if native_words(item["thumbnail_text"], script) < 1:
+        if native_words(texts["thumbnail_text"], script) < 1:
             errors.append(f"{label}: the thumbnail text needs at least 1 word in {script.title()} script")
         return errors
 
-    def _gloss_problems(self, item: dict, label: str) -> list[str]:
-        """Languages other than the owner's (settings.ad_planning.gloss_language) need a translation into it of every
-        text shown to them: written in that language's script and not just the original text again."""
-        gloss_language = self.s.ad_planning.gloss_language
-        if item["language"] == gloss_language:
-            return []
-        gloss_script, gloss_name = self.s.language_scripts[gloss_language], self.s.languages[gloss_language]
-        errors = []
-        for gloss, text, field, needed in (
-                (item["spoken_hindi"], item["spoken_text"], "spoken_hindi", True),
-                (item["thumbnail_hindi"], item["thumbnail_text"], "thumbnail_hindi", item["thumbnail_text"] != item["spoken_text"])):
-            if not needed:
-                continue
-            if not gloss:
-                errors.append(f"{label}: {field} (the {gloss_name} translation) is missing")
-            elif gloss == text or native_words(gloss, gloss_script) < 1:
-                errors.append(f"{label}: {field} must be a {gloss_name} translation in {gloss_script.title()} script, "
-                              f"not the original text")
-        return errors
-
-    def _duplicates(self, items: list[dict]) -> list[str]:
-        """Exact repeats of another hook in the plan, of an ad already made, or of a sample hook."""
-        samples = {h["spoken_text"] for h in load_product()["hook_brief"]["sample_hooks"]}
-        made = {code: {h["spoken_text"] for h in self.store.known_hooks(code)} for code in self.s.languages}
+    def _duplicates(self, items: list[dict], earlier: list[str] = ()) -> list[str]:
+        """Exact repeats of another hook in the plan, of an ad already made, of a hook of an `earlier` plan or of a
+        sample hook."""
+        used = {h["spoken_text"] for h in load_product()["hook_brief"]["sample_hooks"]}
+        used |= {h["spoken_text"] for h in self.store.known_hooks(self.s.ad_planning.plan_language)}
+        used |= set(earlier)
         errors, seen, n = [], set(), self.s.messages.hook_label_chars
         for i in items:
-            if i["kind"] != NEW_HOOK:
-                continue
-            key = (i["language"], i["spoken_text"])
-            if key in seen:
-                errors.append(f"{i['language']} hook {i['spoken_text'][:n]!r} appears twice in the plan")
-            elif i["spoken_text"] in made[i["language"]] or i["spoken_text"] in samples:
-                errors.append(f"{i['language']} hook {i['spoken_text'][:n]!r} already exists (made earlier or a sample)")
-            seen.add(key)
+            text = i["spoken_text"]
+            if text in seen:
+                errors.append(f"hook {text[:n]!r} appears twice in the plan")
+            elif text in used:
+                errors.append(f"hook {text[:n]!r} already exists (made or proposed earlier, or a sample)")
+            seen.add(text)
         return errors
 
     # ---------- read, change, decide ----------
@@ -206,14 +152,14 @@ class AdPlans:
         plan = self.store.latest_ad_plan(PLAN_PENDING)
         if plan:
             return {"plan_id": plan["id"], "status": plan["status"], "message": self.render(plan),
-                    "items": plan["items"]}
+                    "items": plan["items"], "affordable_ads": plan["summary"]["affordable_ads"]}
         last = self.store.latest_ad_plan()
         return {"plan_id": None, "status": None,
                 "last_plan": {"plan_id": last["id"], "status": last["status"], "launch_day": last["launch_day"]} if last else None,
                 "message": "No ad plan is waiting for a decision."}
 
     def revise(self, plan_id: str, replace: list[dict] | None = None, remove: list[int] | None = None) -> dict[str, Any]:
-        """Change texts of new-hook items or drop items. Adding items is not possible (it would change the spend)."""
+        """Change texts of hooks or drop hooks."""
         plan = self._pending(plan_id)
         items = {i["n"]: i for i in plan["items"]}
         errors = []
@@ -224,22 +170,15 @@ class AdPlans:
             item = items.get(r.get("n"))
             if item is None:
                 errors.append(f"#{r.get('n')} is not in the plan")
-            elif item["kind"] != NEW_HOOK:
-                errors.append(f"#{item['n']} is a winning hook on a new body; drop it instead of changing its text")
-            else:
-                spoken = (r.get("spoken_text") or item["spoken_text"]).strip()
-                if (r.get("thumbnail_text") or "").strip():
-                    thumbnail = r["thumbnail_text"].strip()
-                else:                                              # it followed the dialogue, or it keeps its own words
-                    thumbnail = spoken if item["thumbnail_text"] == item["spoken_text"] else item["thumbnail_text"]
-                spoken_hindi = (r.get("spoken_hindi") or "").strip() or ("" if spoken != item["spoken_text"] else item["spoken_hindi"])
-                thumbnail_hindi = ((r.get("thumbnail_hindi") or "").strip()
-                                   or ("" if thumbnail != item["thumbnail_text"] else item["thumbnail_hindi"]))
-                changed = {**item, "spoken_text": spoken, "thumbnail_text": thumbnail,
-                           "spoken_hindi": spoken_hindi, "thumbnail_hindi": thumbnail_hindi}
-                label = f"#{item['n']}"
-                errors += self._script_problems(changed, label) + self._gloss_problems(changed, label)
-                items[item["n"]] = changed
+                continue
+            spoken = (r.get("spoken_text") or item["spoken_text"]).strip()
+            if (r.get("thumbnail_text") or "").strip():
+                thumbnail = r["thumbnail_text"].strip()
+            else:                                              # it followed the dialogue, or it keeps its own words
+                thumbnail = spoken if item["thumbnail_text"] == item["spoken_text"] else item["thumbnail_text"]
+            changed = {**item, "spoken_text": spoken, "thumbnail_text": thumbnail}
+            errors += self._script_problems(changed, self.s.ad_planning.plan_language, f"#{item['n']}")
+            items[item["n"]] = changed
         errors += self._duplicates(list(items.values()))
         if errors:
             return {"revised": False, "errors": sorted(set(errors))}
@@ -254,43 +193,79 @@ class AdPlans:
             raise AdPlanError(f"Plan {plan_id} was already decided.")
         return {"rejected": True, "plan_id": plan_id}
 
-    def approve(self, plan_id: str) -> dict[str, Any]:
-        """Create the ads of the plan. Only the newest pending plan whose launch has not started can be approved."""
+    def approve(self, plan_id: str, ads: list[dict], over_budget_ok: bool = False) -> dict[str, Any]:
+        """Create the ads the owner picked. Only the newest pending plan whose launch has not started can be approved.
+
+        ads: [{n, language, spoken_text?, thumbnail_text?}], one per ad. The texts are the translation of hook #n into
+          that language; for the plan's own language they are ignored and the hook's texts are used.
+        over_budget_ok: the owner confirmed making more ads than the budget affords.
+        """
         plan = self._pending(plan_id)
         if self.clock() >= datetime.combine(date.fromisoformat(plan["launch_day"]), datetime.min.time(),
                                             tzinfo=IST).replace(hour=self.s.meta.start_hour_ist):
             raise AdPlanError(f"Plan {plan_id} was for the launch of {plan['launch_day']}, which has started. "
                               "Wait for the next plan.")
+        hooks = {i["n"]: i for i in plan["items"]}
+        picked, errors = self._picked(hooks, ads)
+        if errors:
+            return {"approved": False, "errors": errors}
+        affordable = plan["summary"]["affordable_ads"]
+        if len(picked) > affordable and not over_budget_ok:
+            return {"approved": False, "needs_confirmation": True, "ads_asked": len(picked), "affordable_ads": affordable,
+                    "message": f"You asked for {len(picked)} ads but the budget affords {affordable} for this launch. "
+                               f"Nothing is made yet. Make all {len(picked)} anyway?"}
         if not self.store.set_ad_plan_status(plan_id, PLAN_PENDING, PLAN_APPROVED):
             raise AdPlanError(f"Plan {plan_id} was already decided.")
-        items, errors, started = plan["items"], [], 0
-        new = [i for i in items if i["kind"] == NEW_HOOK]
-        size = self.s.limits.max_batch_items
-        for chunk in (new[k:k + size] for k in range(0, len(new), size)):
+        started, size = 0, self.s.limits.max_batch_items
+        for chunk in (picked[k:k + size] for k in range(0, len(picked), size)):
             try:
-                batch_id = self.pipeline.submit([{k: i[k] for k in ("language", "spoken_text", "thumbnail_text", "ad_format")}
-                                                 for i in chunk], review=True)
+                batch_id = self.pipeline.submit([{k: a[k] for k in ("language", "spoken_text", "thumbnail_text", "ad_format")}
+                                                 for a in chunk], review=True)
             except ValidationError as exc:
-                errors += [f"#{i['n']}: {exc}" for i in chunk]
-                for i in chunk:
-                    i["error"] = str(exc)
+                errors += [f"#{a['n']} ({a['language']}): {exc}" for a in chunk]
                 continue
             started += len(chunk)
-            for i in chunk:
-                i["batch_id"] = batch_id
-        for i in (i for i in items if i["kind"] == PROVEN_HOOK):
-            try:
-                i["job_id"] = self.redo.approve(self.redo.plan(i["hook_job_id"], ["body"], new_body=i["body"])["plan_id"])["job_id"]
-                started += 1
-            except ValidationError as exc:
-                errors.append(f"#{i['n']}: {exc}")
-                i["error"] = str(exc)
-        self.store.update_ad_plan_items(plan_id, items)
+            for a in chunk:
+                hooks[a["n"]].setdefault("made", []).append({"language": a["language"], "batch_id": batch_id})
+        self.store.update_ad_plan_items(plan_id, plan["items"])
         if started == 0:                                           # nothing began: the plan stays usable
             self.store.set_ad_plan_status(plan_id, PLAN_APPROVED, PLAN_PENDING)
         return {"approved": started > 0, "plan_id": plan_id, "ads_started": started, "errors": errors,
                 "message": (f"Making {started} ads. They arrive here one by one, then each waits for your decision."
                             if started else "Nothing could be started; the plan is still waiting.")}
+
+    def _picked(self, hooks: dict[int, dict], ads: list[dict]) -> tuple[list[dict], list[str]]:
+        """-> (the ads to create, what is wrong with the request)."""
+        own = self.s.ad_planning.plan_language
+        picked, errors, seen = [], [], set()
+        for a in ads:
+            hook = hooks.get(a.get("n"))
+            code = (a.get("language") or "").strip().lower()
+            label = f"#{a.get('n')} ({code or '?'})"
+            if hook is None:
+                errors.append(f"{label}: not in the plan")
+            elif code not in self.s.languages:
+                errors.append(f"{label}: unknown language {code!r}")
+            elif (hook["n"], code) in seen:
+                errors.append(f"{label}: asked for twice")
+            else:
+                seen.add((hook["n"], code))
+                if code == own:
+                    spoken, thumbnail = hook["spoken_text"], hook["thumbnail_text"]
+                else:
+                    spoken = (a.get("spoken_text") or "").strip()
+                    thumbnail = (a.get("thumbnail_text") or "").strip()
+                    if not thumbnail and hook["thumbnail_text"] == hook["spoken_text"]:
+                        thumbnail = spoken
+                ad = {"n": hook["n"], "language": code, "ad_format": hook["ad_format"], "spoken_text": spoken,
+                      "thumbnail_text": thumbnail}
+                problems = [] if code == own else self._script_problems(ad, code, label)
+                errors += problems
+                if not problems:
+                    picked.append(ad)
+        if not ads:
+            errors.append("No ads asked for: give the hook numbers and their languages.")
+        return picked, errors
 
     def _pending(self, plan_id: str) -> dict[str, Any]:
         plan = self.store.get_ad_plan(plan_id)
@@ -304,38 +279,27 @@ class AdPlans:
         return plan
 
     # ---------- the message the owner reads ----------
-    def _nothing_message(self, plan: dict) -> str:
-        day = date.fromisoformat(plan["launch_day"]).strftime("%a %d %b")
-        return f"No new ads planned for the launch on {day}. " + " ".join(plan["notes"])
-
     def render(self, plan: dict) -> str:
-        """The Telegram text: totals, then per language the numbered ads with both texts (and Hindi in brackets)."""
+        """The Telegram text: the budget, then the numbered hooks and how to reply."""
         items, summary = plan["items"], plan["summary"]
         day = date.fromisoformat(plan["launch_day"]).strftime("%a %d %b")
-        count = lambda kind=None, fmt=None: sum((kind is None or i["kind"] == kind) and (fmt is None or i["ad_format"] == fmt)
-                                                for i in items)
+        affordable = summary["affordable_ads"]
+        images = any(i["ad_format"] == FORMAT_IMAGE for i in items)
         totals = lines(
-            f"{len(items)} new ads: {count(NEW_HOOK, FORMAT_VIDEO)} new-hook videos, {count(NEW_HOOK, FORMAT_IMAGE)} "
-            f"new-hook images, {count(PROVEN_HOOK)} winning hooks on a new body.",
+            f"{len(items)} new hooks. The budget affords {affordable} new ad{'s' if affordable != 1 else ''} "
+            "(one hook in one language = one ad).",
             f"Budget left Rs {summary['budget_left_inr']:,.0f} of Rs {summary['monthly_budget_inr']:,.0f}; about "
             f"Rs {summary['expected_cost_per_new_ad_inr']:,.0f} per new ad.",
-            f"Image or video: {summary['format_reason']}.", *summary["notes"])
-        by_language = []
-        for code in dict.fromkeys(i["language"] for i in sorted(items, key=lambda i: i["n"])):   # numbers run in order
-            mine = [i for i in items if i["language"] == code]
-            by_language.append(blocks(f"{self.s.languages[code]} ({code}): {len(mine)} ad{'s' if len(mine) != 1 else ''}",
-                                      *(self._item(i) for i in mine)))
-        return blocks(headline(PLAN, f"Ad plan for the launch on {day} (ads start {self.s.meta.start_hour_ist}:00 IST)"), totals, *by_language,
-                      "Reply: approve (makes all of these), change #n to <new text>, drop #n, or reject.")
+            *([f"Image or video: {summary['format_reason']}."] if images else []), *summary["notes"])
+        languages = ", ".join(f"{c} ({self.s.languages[c]})" for c in self.s.ad_planning.get("languages", self.s.languages))
+        return blocks(headline(PLAN, f"Ad plan for the launch on {day} (ads start {self.s.meta.start_hour_ist}:00 IST)"),
+                      totals, *(self._item(i) for i in items),
+                      lines('Reply once with all your picks, e.g. "1: ta, te; 4: all".', f"Languages: {languages}.",
+                            "Also: change #n to <new text>, drop #n, or reject."))
 
-    def _item(self, i: dict) -> str:
-        label = self.s.ad_planning.gloss_label
-        gloss = lambda text: f" ({label}: {text})" if text else ""
-        if i["kind"] == PROVEN_HOOK:
-            title = f"WINNING hook ({i['results']} results, Rs {i['cpr_inr']:,.0f} each) on a new body: {i['body']}"
-        else:
-            title = f"NEW hook, {i['ad_format']} ad"
+    @staticmethod
+    def _item(i: dict) -> str:
+        title = f"{i['ad_format'].title()} hook"
         if i["thumbnail_text"] == i["spoken_text"]:
-            return entry(title, f"Thumbnail and dialogue: {i['spoken_text']}{gloss(i['spoken_hindi'])}", n=i["n"])
-        return entry(title, f"Thumbnail: {i['thumbnail_text']}{gloss(i['thumbnail_hindi'])}",
-                     f"Dialogue: {i['spoken_text']}{gloss(i['spoken_hindi'])}", n=i["n"])
+            return entry(title, f"Thumbnail and dialogue: {i['spoken_text']}", n=i["n"])
+        return entry(title, f"Thumbnail: {i['thumbnail_text']}", f"Dialogue: {i['spoken_text']}", n=i["n"])

@@ -15,7 +15,7 @@ from metaads.adaccount import attribution_windows_param, insights_field, sum_act
 from metaads.meta import GraphClient, build_adset_fields, default_start_time
 from metaads.planning import launch_day
 from metaads.ratelimit import RateLimiter
-from test_adplan import FakePipeline, FakeRedo, campaign, hook, make, plan_of, tamil
+from test_adplan import campaign, make, pick, plan_of, two
 from metaads.pipeline import Pipeline
 from test_pipeline import Fakes, Recorder, env  # noqa: F401  (env is a fixture)
 
@@ -71,6 +71,12 @@ def test_new_ad_sets_are_attributed_with_the_click_window_from_the_settings():
     spec = lambda s: json.loads(build_adset_fields(s.meta, "n", "c", "2026-11-02T06:00:00+05:30", {}, "app", "url")["attribution_spec"])
     assert spec(BASE) == [{"event_type": "CLICK_THROUGH", "window_days": 7}]               # a click, up to 7 days; no view-through
     assert spec(changed(meta={"attribution_click_days": 1})) == [{"event_type": "CLICK_THROUGH", "window_days": 1}]
+
+
+def test_new_ad_sets_get_the_cost_per_result_goal_from_the_settings():
+    bid = lambda s: build_adset_fields(s.meta, "n", "c", "2026-11-02T06:00:00+05:30", {}, "app", "url")
+    assert (bid(BASE)["bid_strategy"], bid(BASE)["bid_amount"]) == ("COST_CAP", "10000")            # Rs 100
+    assert bid(changed(meta={"cost_per_result_goal": 12000}))["bid_amount"] == "12000"
 
 
 def test_results_are_read_in_the_same_click_window():
@@ -153,27 +159,19 @@ def test_the_caption_lengths_come_from_the_settings(env):
 
 # ---------- the daily plan ----------
 def test_the_plan_message_and_the_stale_check_use_the_configured_start_hour(tmp_path):
-    plan = plan_of(campaign("Hindi", video=1))
-    ap, store, pipe, _ = make(tmp_path, plan)
-    ap.s = changed(meta={"start_hour_ist": 9})
-    res = ap.propose([hook()])
+    ap, store, pipe = make(tmp_path, plan_of(campaign("Hindi", video=1)))
+    ap.s = changed(meta={"start_hour_ist": 9}, ad_planning={"daily_hooks": 2})
+    res = ap.propose(two())
     assert "(ads start 9:00 IST)" in res["message"]
     ap.clock = lambda: datetime(2026, 11, 3, 8, 59, tzinfo=IST)
-    assert ap.approve(res["plan_id"])["approved"] is True                                  # 6:00 IST has passed, 9:00 has not
+    assert ap.approve(res["plan_id"], [pick(1)])["approved"] is True                       # 6:00 IST has passed, 9:00 has not
 
 
-def test_the_owners_language_and_its_label_come_from_the_settings(tmp_path):
-    plan = plan_of(campaign("Hindi", video=1))
-    ap, *_ = make(tmp_path, plan)
-    ap.s = changed(ad_planning={"gloss_language": "ta", "gloss_label": "தமிழ்"})
-    # Hindi is no longer the owner's language, so a Hindi hook now needs a Tamil translation (not Devanagari)
-    res = ap.propose([hook()])
-    assert any("spoken_hindi (the Tamil translation) is missing" in e for e in res["errors"])
-    good = ap.propose([hook(spoken_hindi="நீங்கள் news reporter என்றால் இந்த app")])
-    assert good["proposed"] is True and "(தமிழ்: நீங்கள் news reporter என்றால் இந்த app)" in good["message"]
-    # and a Tamil hook needs none any more
-    ap.plan_new_ads = lambda: plan_of(campaign("Tamil", video=1))
-    assert ap.propose([hook("ta", spoken="நீங்கள் news reporter என்றால் இந்த app உங்களுக்கு தான்!", thumb="news reporter என்றால் இந்த app")])["proposed"] is True
+def test_the_plans_language_and_hook_count_come_from_the_settings(tmp_path):
+    ap, *_ = make(tmp_path, plan_of(campaign("Hindi", video=1)), plan_language="ta", daily_hooks=1)
+    res = ap.propose([{"spoken_text": "News reporter हो तो आज ही ये app इस्तेमाल करो!"}])
+    assert any("words in Tamil script" in e for e in res["errors"])
+    assert ap.propose([{"spoken_text": "நீங்கள் news reporter என்றால் இந்த app உங்களுக்கு தான்!"}])["proposed"] is True
 
 
 def test_ad_planning_formats_and_languages_filters():

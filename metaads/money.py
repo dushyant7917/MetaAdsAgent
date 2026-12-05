@@ -1,4 +1,4 @@
-"""Money units. Graph budgets (and settings.meta.daily_budget) are in paise; Meta insight `spend` and the
+"""Money units. Graph budgets and bid amounts (settings.meta.daily_budget and cost_per_result_goal) are in paise; Meta insight `spend` and the
 autopause thresholds are in rupees. Convert here, nowhere else."""
 from __future__ import annotations
 

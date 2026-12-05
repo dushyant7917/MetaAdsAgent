@@ -316,3 +316,21 @@ def test_the_dry_run_names_the_format_and_never_needs_a_video_id_for_an_image_ad
     assert by_job[jobs[0]]["ad_format"] == "video" and by_job[jobs[1]]["ad_format"] == "image"
     spec = json.loads(parse_qs(by_job[jobs[1]]["ops"][-1]["body"])["creative"][0])["object_story_spec"]
     assert "link_data" in spec and not fake.calls
+
+
+def test_a_hook_is_never_uploaded_with_a_second_body(env):
+    up, store, fake, jobs, *_ = env
+    first = store.get_job(jobs[0])                                            # body teal
+    hook = {k: first[k] for k in ("language", "spoken_text", "thumbnail_text")}
+    _, [other] = store.create_batch([{**hook, "body": "plum"}])
+    store.update_job(other, status="done", ad_path=first["ad_path"])
+    with pytest.raises(ValidationError, match=f"{other}: this hook is already on Meta"):
+        up.submit(job_ids=[jobs[0], other], background=False)                 # both in one request
+    store.upsert_meta_upload(jobs[0], status="queued")
+    with pytest.raises(ValidationError, match="already on Meta"):
+        up.submit(job_ids=[other], background=False)                          # while the first is still uploading
+    store.upsert_meta_upload(jobs[0], status="done", adset_id="as1", ad_id="ad1")
+    with pytest.raises(ValidationError, match="already on Meta"):
+        up.submit(job_ids=[other], background=False)                          # after the first one launched
+    assert fake.calls == []
+

@@ -123,6 +123,7 @@ watchdog:
 meta:                          # upload to Meta (Marketing API). Secrets and IDs come from .env (META_*), see .env.example
   api_version: v25.0
   daily_budget: 50000          # paise per ad set (50000 = Rs 500)
+  cost_per_result_goal: 10000  # paise (Rs 100): every new ad set's cost per result goal (Meta cost cap); Meta aims to keep the average cost per conversion_event at or under it
   conversion_event: START_TRIAL
   cta: INSTALL_MOBILE_APP
   country: IN                  # used when a language has no states below
@@ -180,7 +181,7 @@ orphan_data:                   # metaads.orphan_data, runs as set in schedules (
   min_age_hours: 24            # a file/folder is only deleted once nothing in it changed for this long (a job may still be writing it)
 
 old_data:                      # metaads.old_data, runs as set in schedules (scripts/install_old_data_cleanup_timer.sh): deletes the files of ads that are done with
-  uploaded_keep_days: 2        # an ad uploaded to Meta (or whose upload failed) loses its files this many days after the upload; the work folder (the hook's data, not the finished ad) of a video ad stays while its hook is a winner that is not retired (ad_planning.retire_hook_after_failures) or its ad set still runs below ad_planning.performing_min_results
+  uploaded_keep_days: 2        # an ad uploaded to Meta (or whose upload failed) loses its files this many days after the upload
   discarded_keep_days: 2       # an ad you dropped or redid, or that failed, loses its files this many days after that; a redo plan you never answered protects its ad for this long
 
 ad_planning:                   # metaads.planning: how many new ads the rest of the month can afford. Amounts here are Rs, not paise
@@ -188,23 +189,21 @@ ad_planning:                   # metaads.planning: how many new ads the rest of 
   gst_pct: 18                  # 18% GST charged by Meta on top of ad spend in India (0 to disable)
   languages: [hi, bn, gu, kn, mr, ta, te]  # languages to plan ads for (all managed campaigns)
   formats: [video]             # ad formats to suggest in plans: [video], [image], or both [video, image]
-  performing_min_results: 50   # an ad set that reached this many results is a winner (autopause did not stop it on the way), and its hook is proven; a later pause does not undo that
+  performing_min_results: 50   # an ad set that reached this many results is a winner (autopause did not stop it on the way); a later pause does not undo that
   reserve_pct: 20              # of the budget left, kept unspent for cost swings and ad sets that overdeliver (first 3 weeks)
   late_reserve_pct: 10         # the same, from day late_month_from_day on: less time is left for the forecast to be wrong
   late_month_from_day: 22      # day of the month (IST) the last week starts
   max_new_per_day: 20
   trend_days: 3                # full days of recent delivery that set an ad set's forward spend and cost per result
-  retire_hook_after_failures: 3 # a winning hook stops being reused once its newest this-many decided ad sets in a row were paused before performing_min_results; a later win resets it
   tie_break_order: [hi, te, kn, mr, gu, bn]   # language codes: who gets the extra ads when languages tie (all weigh the same); unlisted ones come last
-  exploit_share: 0.6           # share of new ads that put a proven hook on another body; the rest are new hooks
   format_give_up_after: 10     # a format with this many decided ad sets and no win gets no new hooks while the other format has won (a format with wins is split by win rate)
   hook_history_limit: 5        # winning and failing hooks per list that get_hook_performance returns
-  gloss_language: hi           # the language the owner reads: hooks in other languages are shown with a translation into it
-  gloss_label: "हिंदी"          # the word that introduces that translation in the plan message: (हिंदी: ...)
+  daily_hooks: 10              # new hooks the daily plan sends; the owner replies with the languages each is made in
+  plan_language: hi            # the language the daily plan's hooks are written in; other languages are translated from it once picked
   proposal_retries: 3          # how often Hermes may fix its hooks after propose_ad_plan refuses them
   memory_note_lines: 8         # lines of the "Ad performance notes" entry Hermes keeps in its memory
   min_native_words: 2          # a hook text must have at least this many words in its language's own script (English words in Latin letters are fine)
-  recent_hooks_limit: 15       # hook texts per language that get_hook_brief shows the writer, so new ones are not repeats
+  recent_hooks_limit: 15       # hook texts already made / proposed that get_hook_brief shows the writer, so new ones are not repeats
   prior_win_rate: 0.15         # chance a new ad becomes a winner, until enough ad sets have a decided outcome
   prior_weight: 10             # how many decided ad sets that prior counts as
   default_loser_spend_inr: 200 # spend before a losing ad set is paused, until some have been paused
