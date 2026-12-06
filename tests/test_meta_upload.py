@@ -191,6 +191,13 @@ def test_dry_run_sends_nothing(env):
     assert store.get_meta_upload(jobs[0]) is None
 
 
+def test_the_target_cpr_is_only_set_when_asked_for(env):
+    up, store, fake, jobs, batch_id, _ = env
+    adset = lambda **kw: up.submit(job_ids=[jobs[0]], dry_run=True, **kw)["ads"][0]["ops"][0]["body"]
+    assert "bid_amount" not in adset() and "LOWEST_COST_WITHOUT_CAP" in adset()                # the default
+    assert "bid_amount=10000" in adset(cost_cap=True) and "COST_CAP" in adset(cost_cap=True)
+
+
 def test_asking_for_the_upload_approves_the_ads_but_a_dry_run_does_not(env):
     up, store, fake, jobs, batch_id, _ = env
     store.set_review(jobs, "pending")

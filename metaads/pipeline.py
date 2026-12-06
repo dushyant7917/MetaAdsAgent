@@ -25,13 +25,15 @@ from .messages import FAIL, IMAGE, OK, WAIT, WARN, blocks, entry, headline, line
 from .notify import Notifier, NullNotifier
 from .planner import PlanResult, plan_poster_window
 from .transcribe import NoSpeechRecognizedError
+from .videogen import VideoBlockedError
 from .durations import DurationEstimateError, pick_durations
 
 log = logging.getLogger("metaads.pipeline")
 
 # Ends the batch summary when ads wait for the owner; Hermes never sees the summary, so this is what asks.
 REVIEW_PROMPT = lines(headline(WAIT, "Waiting for your decision."), "Reply to an ad (or give its id) with:",
-                      "• approve (uploads it to Meta)", "• drop", "• or what to change", "'approve all' works.")
+                      "• approve (uploads it to Meta, no target CPR)", "• approve with target CPR", "• drop",
+                      "• or what to change", "'approve all' works.")
 
 
 # Added to an ad's caption when the poster window is the planner's last-resort guess (no words, or none usable).
@@ -297,23 +299,46 @@ class Pipeline:
         return thread
 
     def _run_with_retry(self, job_id: str, chat_id: str | None) -> None:
-        attempts = self.s.limits.job_attempts
-        for attempt in range(1, attempts + 1):       # automatic retries; stages already done are not repeated
+        images = self.s.limits.image_tries
+        for image_no in range(1, images + 1):
+            exc = self._attempts(job_id, chat_id)
+            if exc is None:
+                return
+            # Veo blocked this image on every try: start over with a new one (no later stage has run yet).
+            if not (image_no < images and isinstance(exc, VideoBlockedError) and self._drop_image(job_id)):
+                break
+            log.warning("job %s: video blocked on every try with image %d; trying a new image", job_id, image_no)
+        job = self.store.get_job(job_id)
+        error = job["error"] + (f" (tried with {image_no} different images)" if image_no > 1 else "")
+        self.store.update_job(job_id, status="failed", error=error)
+        self._safe(self.notifier.send_report, chat_id, blocks(
+            headline(FAIL, f"Ad {job['idx'] + 1} ({self.s.languages[job['language']]}) failed at stage '{job['stage']}'"),
+            error))
+
+    def _attempts(self, job_id: str, chat_id: str | None) -> Exception | None:
+        """Run the job up to limits.job_attempts times (stages already done are not repeated). None when it finished,
+        else the last error; the job stays "running" until the caller decides it has failed."""
+        last: Exception | None = None
+        for attempt in range(1, self.s.limits.job_attempts + 1):
             try:
                 self.store.update_job(job_id, status="running", attempts=attempt)
                 self.run_job(job_id, chat_id)
-                return
+                return None
             except Exception as exc:
                 log.exception("job %s attempt %s failed", job_id, attempt)
-                err = f"{type(exc).__name__}: {exc}"
-                final = attempt == attempts or not getattr(exc, "retryable", True)   # a lost hook file cannot come back on retry
-                self.store.update_job(job_id, status="failed" if final else "running", error=err)
-                if final:
+                self.store.update_job(job_id, error=f"{type(exc).__name__}: {exc}")
+                last = exc
+                if not getattr(exc, "retryable", True):          # a lost hook file cannot come back on retry
                     break
+        return last
+
+    def _drop_image(self, job_id: str) -> bool:
+        """Delete the job's own image so the next attempt makes a new one. False when the image is reused from an earlier ad."""
         job = self.store.get_job(job_id)
-        self._safe(self.notifier.send_report, chat_id, blocks(
-            headline(FAIL, f"Ad {job['idx'] + 1} ({self.s.languages[job['language']]}) failed at stage '{job['stage']}'"),
-            job["error"]))
+        if hookfiles.is_reused(job, "image"):
+            return False
+        hookfiles.stage_file(self.s, job, "image", self.store.get_job).unlink(missing_ok=True)
+        return True
 
     @staticmethod
     def _safe(fn, *args) -> None:

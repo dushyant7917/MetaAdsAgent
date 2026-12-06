@@ -46,7 +46,8 @@ def env(tmp_path):
 
 class Fakes:
     def __init__(self, fail_image_for=None, video_fail_first=False, block_text=None, durations_fail=False,
-                 video_always_fails=False, transcribe_fails=False, no_speech=False):
+                 video_always_fails=False, transcribe_fails=False, no_speech=False, block_first=0):
+        self.block_first = block_first                          # the first N Veo calls are blocked by the safety filter
         self.calls = {"image": 0, "video": 0}
         self.fail_image_for, self.video_fail_first, self.block_text = fail_image_for, video_fail_first, block_text
         self.prompts = []
@@ -70,7 +71,7 @@ class Fakes:
         def video(text, lang, out, dur, img):
             self.calls["video"] += 1
             self.prompts.append((text, dur, img))
-            if self.block_text and self.block_text in text:
+            if self.calls["video"] <= self.block_first or (self.block_text and self.block_text in text):
                 raise VideoBlockedError("content policy")
             if self.video_fail_first and self.calls["video"] == 1:
                 raise RuntimeError("video hiccup")
@@ -174,9 +175,28 @@ def test_failure_in_one_item_does_not_stop_the_others(env):
     assert (st["done"], st["failed"]) == (2, 1)                       # the blocked item failed; it did not become an image ad
     assert [a["status"] for a in st["ads"]] == ["done", "failed", "done"]
     assert [a["ad_format"] for a in st["ads"]] == ["video", "video", "video"]
-    assert fakes.calls["video"] == 2 + BASE.limits.job_attempts and fakes.calls["image"] == 3   # the blocked item was retried (its image kept), no image ad made
-    assert "content policy" in st["ads"][1]["error"]
+    tries = BASE.limits.job_attempts * BASE.limits.image_tries
+    assert fakes.calls["video"] == 2 + tries and fakes.calls["image"] == 2 + BASE.limits.image_tries   # blocked on every try with each image; no image ad made
+    assert "content policy" in st["ads"][1]["error"] and f"tried with {BASE.limits.image_tries} different images" in st["ads"][1]["error"]
     assert rec.texts[-1].startswith("⚠️ 2 of 3 ads created") and "image ads" not in rec.texts[-1]
+
+
+def test_a_video_blocked_on_every_try_is_made_again_from_a_new_image_with_as_many_tries(env):
+    n = BASE.limits.job_attempts
+    fakes = Fakes(block_first=n)                                      # every try with the first image is blocked
+    p, _ = _pipeline(env, fakes)
+    batch = p.submit([{"language": "hi", "spoken_text": "Dialogue words", "thumbnail_text": "Headline"}], background=False)
+    assert p.status(batch)["ads"][0]["status"] == "done" and fakes.calls["image"] == 2 and fakes.calls["video"] == n + 1
+
+
+def test_the_second_image_gets_the_same_number_of_video_tries_before_the_ad_fails(env):
+    n = BASE.limits.job_attempts
+    fakes = Fakes(block_first=2 * n)
+    p, rec = _pipeline(env, fakes)
+    batch = p.submit([{"language": "hi", "spoken_text": "Dialogue words", "thumbnail_text": "Headline"}], background=False)
+    st = p.status(batch)["ads"][0]
+    assert st["status"] == "failed" and fakes.calls["image"] == 2 and fakes.calls["video"] == 2 * n
+    assert "tried with 2 different images" in st["error"] and "tried with 2 different images" in rec.texts[-1]
 
 
 def test_failure_in_a_stage_other_than_the_video_is_still_a_failure(env):

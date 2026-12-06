@@ -123,7 +123,7 @@ watchdog:
 meta:                          # upload to Meta (Marketing API). Secrets and IDs come from .env (META_*), see .env.example
   api_version: v25.0
   daily_budget: 50000          # paise per ad set (50000 = Rs 500)
-  cost_per_result_goal: 10000  # paise (Rs 100): every new ad set's cost per result goal (Meta cost cap); Meta aims to keep the average cost per conversion_event at or under it
+  cost_per_result_goal: 10000  # paise (Rs 100): target CPR (Meta cost cap), used only when an upload is asked for with the target CPR; Meta aims to keep the average cost per conversion_event at or under it
   conversion_event: START_TRIAL
   cta: INSTALL_MOBILE_APP
   country: IN                  # used when a language has no states below
@@ -154,6 +154,7 @@ limits:
   image_rpm: 140
   video_rpm: 4
   job_attempts: 5              # a failing ad is tried this often (the first try and 4 retries); stages already done are not repeated (after the last try the ad fails)
+  image_tries: 2               # images tried for one video ad: when Veo's safety filter blocks the video on all job_attempts tries, a new image is made and tried again; after the last image the ad fails
   heartbeat_attempts: 2        # one healthchecks.io ping is tried this often
   list_ads_default: 10
   list_ads_max: 30

@@ -68,15 +68,20 @@ def test_the_start_hour_comes_from_the_settings():
 
 # ---------- attribution ----------
 def test_new_ad_sets_are_attributed_with_the_click_window_from_the_settings():
-    spec = lambda s: json.loads(build_adset_fields(s.meta, "n", "c", "2026-11-02T06:00:00+05:30", {}, "app", "url")["attribution_spec"])
+    spec = lambda s: json.loads(build_adset_fields(s.meta, "n", "c", "2026-11-02T06:00:00+05:30", {}, "app", "url", cost_cap=False)["attribution_spec"])
     assert spec(BASE) == [{"event_type": "CLICK_THROUGH", "window_days": 7}]               # a click, up to 7 days; no view-through
     assert spec(changed(meta={"attribution_click_days": 1})) == [{"event_type": "CLICK_THROUGH", "window_days": 1}]
 
 
 def test_new_ad_sets_get_the_cost_per_result_goal_from_the_settings():
-    bid = lambda s: build_adset_fields(s.meta, "n", "c", "2026-11-02T06:00:00+05:30", {}, "app", "url")
+    bid = lambda s: build_adset_fields(s.meta, "n", "c", "2026-11-02T06:00:00+05:30", {}, "app", "url", cost_cap=True)
     assert (bid(BASE)["bid_strategy"], bid(BASE)["bid_amount"]) == ("COST_CAP", "10000")            # Rs 100
     assert bid(changed(meta={"cost_per_result_goal": 12000}))["bid_amount"] == "12000"
+
+
+def test_ad_sets_have_no_target_cost_per_result_unless_asked_for():
+    f = build_adset_fields(BASE.meta, "n", "c", "2026-11-02T06:00:00+05:30", {}, "app", "url", cost_cap=False)
+    assert f["bid_strategy"] == "LOWEST_COST_WITHOUT_CAP" and "bid_amount" not in f
 
 
 def test_results_are_read_in_the_same_click_window():

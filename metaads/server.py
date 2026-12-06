@@ -145,7 +145,7 @@ def list_ads(limit: int | None = None, awaiting_review: bool = False) -> dict:
 
 @mcp.tool()
 def upload_ads(job_ids: list[str] | None = None, batch_id: str | None = None, chat_id: str | None = None,
-               dry_run: bool = False, start_time: str | None = None) -> dict:
+               dry_run: bool = False, start_time: str | None = None, cost_cap: bool = False) -> dict:
     """Upload finished ads to Meta: a new ACTIVE ad set (own budget, the language's states) and ad for EACH ad,
     in the language's campaign. Spends money, so call it only when the owner approved these ads (or asked to upload them).
 
@@ -155,11 +155,13 @@ def upload_ads(job_ids: list[str] | None = None, batch_id: str | None = None, ch
     request is refused up front if an ad is unfinished or a .env value is missing.
     The ad sets start at the next 6:00 IST. Pass start_time (ISO 8601, e.g. "2026-11-03T09:00", read as IST when no
     offset is given) ONLY when the owner names a start time.
+    By default new ad sets have NO target cost per result (lowest cost bidding). Pass cost_cap=True ONLY when the owner
+    explicitly says to upload with the target CPR / cost cap.
     dry_run=True only shows the exact requests that would be sent, nothing is sent to Meta.
     """
     try:
         return uploader().submit(job_ids=job_ids, batch_id=batch_id, chat_id=chat_id, dry_run=dry_run,
-                                start_time=start_time)
+                                start_time=start_time, cost_cap=cost_cap)
     except ValidationError as exc:
         return {"started": False, "error": str(exc)}
 

@@ -236,11 +236,14 @@ def build_attribution_spec(cfg: Any) -> list[dict[str, Any]]:
 
 
 def build_adset_fields(cfg: Any, name: str, campaign_id: str, start_time: str, targeting: dict[str, Any],
-                       app_id: str, store_url: str) -> dict[str, str]:
+                       app_id: str, store_url: str, cost_cap: bool) -> dict[str, str]:
+    """cost_cap=True: Meta's cost cap at settings.meta.cost_per_result_goal (the target CPR). False: lowest cost, no target CPR."""
+    bid = ({"bid_strategy": "COST_CAP", "bid_amount": str(cfg.cost_per_result_goal)} if cost_cap
+           else {"bid_strategy": "LOWEST_COST_WITHOUT_CAP"})
     return {
         "name": name, "campaign_id": campaign_id, "daily_budget": str(cfg.daily_budget),
         "billing_event": "IMPRESSIONS", "optimization_goal": "OFFSITE_CONVERSIONS",
-        "bid_strategy": "COST_CAP", "bid_amount": str(cfg.cost_per_result_goal), "start_time": start_time, "status": "ACTIVE",
+        **bid, "start_time": start_time, "status": "ACTIVE",
         "destination_type": "APP",
         "promoted_object": json.dumps({"application_id": app_id, "object_store_url": store_url,
                                        "custom_event_type": cfg.conversion_event}),

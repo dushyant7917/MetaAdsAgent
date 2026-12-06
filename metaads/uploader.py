@@ -135,7 +135,8 @@ class MetaUploader:
 
     # ---------- entry point ----------
     def submit(self, job_ids: list[str] | None = None, batch_id: str | None = None, chat_id: str | None = None,
-               dry_run: bool = False, background: bool = True, start_time: str | None = None) -> dict[str, Any]:
+               dry_run: bool = False, background: bool = True, start_time: str | None = None,
+               cost_cap: bool = False) -> dict[str, Any]:
         if start_time:
             try:
                 start_time = parse_start_time(start_time)
@@ -148,14 +149,14 @@ class MetaUploader:
             return {"started": False, "error": "Everything requested is already on Meta", **extra}
         env = self.load_env({j["language"] for j in todo})
         if dry_run:
-            return {"started": False, "dry_run": True, "ads": self._dry_run(todo, env, start_time), **extra}
+            return {"started": False, "dry_run": True, "ads": self._dry_run(todo, env, start_time, cost_cap), **extra}
         upload_id = "u" + uuid.uuid4().hex[:8]
         with self._lock:
             self._active.update(j["id"] for j in todo)
         for j in todo:
             self.store.upsert_meta_upload(j["id"], upload_id=upload_id, status="queued", stage="queued", error=None)
         self.store.set_review([j["id"] for j in todo], REVIEW_APPROVED)      # asking for the upload is the approval
-        args = (upload_id, todo, env, chat_id, start_time)
+        args = (upload_id, todo, env, chat_id, start_time, cost_cap)
         if background:
             threading.Thread(target=self._run, args=args, daemon=True, name=f"metaads-meta-{upload_id}").start()
         else:
@@ -175,7 +176,7 @@ class MetaUploader:
 
     # ---------- payloads ----------
     def _group(self, job: dict, i: int, env: MetaEnv, day: str, start: str, region_keys: list[str],
-               video_id: str | None, image_hash: str, adset_id: str | None) -> list[dict[str, Any]]:
+               video_id: str | None, image_hash: str, adset_id: str | None, cost_cap: bool) -> list[dict[str, Any]]:
         cfg, acct = self.s.meta, env.ad_account_id
         lang = self.s.languages[job["language"]]
         if job["ad_format"] == FORMAT_IMAGE:
@@ -187,12 +188,12 @@ class MetaUploader:
         group = []
         if not adset_id:
             fields = build_adset_fields(cfg, ad_set_name(lang, day, job["id"]), env.campaigns[job["language"]], start,
-                                        build_targeting(cfg, region_keys), env.app_id, env.store_url)
+                                        build_targeting(cfg, region_keys), env.app_id, env.store_url, cost_cap)
             group.append(adset_op(f"adset_{i}", acct, fields))
         group.append(ad_op(f"ad_{i}", acct, creative["name"], creative, adset_id, f"adset_{i}"))
         return group
 
-    def _dry_run(self, jobs: list[dict], env: MetaEnv, start_time: str | None) -> list[dict[str, Any]]:
+    def _dry_run(self, jobs: list[dict], env: MetaEnv, start_time: str | None, cost_cap: bool) -> list[dict[str, Any]]:
         now = self.clock()
         day, start = now.astimezone().strftime("%Y-%m-%d"), start_time or default_start_time(now, self.s.meta.start_hour_ist)
         out = []
@@ -200,17 +201,17 @@ class MetaUploader:
             states = self.s.meta.language_states.get(job["language"]) or []
             keys = resolve_region_keys(None, _resolve_path(self.s.meta.regions_cache), self.s.meta.country, states)
             keys = [k or f"<region key of {st}>" for k, st in zip(keys, states)]
-            ops = self._group(job, i, env, day, start, keys, "<video_id>", "<image_hash>", None)
+            ops = self._group(job, i, env, day, start, keys, "<video_id>", "<image_hash>", None, cost_cap)
             out.append({"job_id": job["id"], "ad_format": job["ad_format"], "file": job["ad_path"], "ops": ops})
         return out
 
     # ---------- the upload ----------
     def _run(self, upload_id: str, jobs: list[dict], env: MetaEnv, chat_id: str | None,
-             start_time: str | None = None) -> None:
+             start_time: str | None, cost_cap: bool) -> None:
         failed: dict[str, str] = {}
         start = start_time or default_start_time(self.clock(), self.s.meta.start_hour_ist)
         try:
-            self._upload(upload_id, jobs, env, failed, start)
+            self._upload(upload_id, jobs, env, failed, start, cost_cap)
         except Exception as exc:                                          # a bug must not leave jobs "running"
             log.exception("meta upload %s crashed", upload_id)
             for j in jobs:
@@ -229,7 +230,8 @@ class MetaUploader:
         log.warning("meta upload %s failed at %s: %s", job_id, stage, exc)
         self.store.upsert_meta_upload(job_id, status="failed", stage=stage, error=str(exc))
 
-    def _upload(self, upload_id: str, jobs: list[dict], env: MetaEnv, failed: dict[str, str], start: str) -> None:
+    def _upload(self, upload_id: str, jobs: list[dict], env: MetaEnv, failed: dict[str, str], start: str,
+                cost_cap: bool) -> None:
         cfg = self.s.meta
         client = self.client_factory(env.token)
         acct = env.ad_account_id
@@ -320,7 +322,7 @@ class MetaUploader:
         for i, j in enumerate(ready):
             st = state[j["id"]]
             groups.append(self._group(j, i, env, day, start, regions[j["language"]], st.get("video_id"),
-                                      st["image_hash"], st.get("adset_id")))
+                                      st["image_hash"], st.get("adset_id"), cost_cap))
             save(j["id"], stage="publish")
         try:
             results = client.batch(groups)

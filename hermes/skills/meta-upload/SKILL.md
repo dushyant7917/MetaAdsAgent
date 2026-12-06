@@ -18,6 +18,8 @@ Meta ad text and headline are the ad's `spoken_text`.
 2. Call `upload_ads(batch_id=...)` or `upload_ads(job_ids=[...])`. Ad sets start at the next {{meta.start_hour_ist}}:00 IST by default; pass `start_time` (e.g. `2026-11-03T09:00`, IST) only when
    the owner names a start time. Add `dry_run=true` only if the owner wants to
    see what would be sent first.
+   By default ad sets have **no target CPR** (lowest cost bidding). Only when the owner explicitly says to upload "with target CPR"
+   (or with the cost cap), pass `cost_cap=true`. Never add it on your own and don't ask about it: no mention means no target CPR.
 3. If it returns `started: true`: one short line ("Uploading 3 ads to Meta"). The result arrives in the chat by
    itself (ad set and ad ids per ad, or the reason one failed). Use `get_upload_status(upload_id)` only when asked.
 4. If `started: false`, pass on the `error` (an unfinished ad, a language with no campaign, a missing .env value).

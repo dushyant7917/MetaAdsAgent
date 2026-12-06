@@ -19,7 +19,7 @@ owner talks about by reply-to, id, or language and position. Every waiting ad mu
 
 | The owner says | You do |
 |---|---|
-| approve / ok / upload (one, some, "approve all", "rest are fine") | one `upload_ads(job_ids=[...])` for all approved ads together |
+| approve / ok / upload (one, some, "approve all", "rest are fine") | one `upload_ads(job_ids=[...])` for all approved ads together. Target CPR or not: see `meta-upload` |
 | drop / delete / discard it | `drop_ads(job_ids=[...])` |
 | what is wrong or what to change ("image is bad", "voice cut off", "different body", "change the image words") | pick `changes` with the table in `ad-redo`, then `plan_redo` and straight away `approve_redo`: the feedback is the go-ahead, do not ask "go ahead?". Reply with one line saying what is being redone (it costs a Veo clip when the image or video changes) |
 
