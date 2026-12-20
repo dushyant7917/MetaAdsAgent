@@ -190,7 +190,7 @@ ad_planning:                   # metaads.planning: how many new ads the rest of 
   gst_pct: 18                  # 18% GST charged by Meta on top of ad spend in India (0 to disable)
   languages: [hi, bn, gu, kn, mr, ta, te]  # languages to plan ads for (all managed campaigns)
   formats: [video]             # ad formats to suggest in plans: [video], [image], or both [video, image]
-  performing_min_results: 50   # an ad set that reached this many results is a winner (autopause did not stop it on the way); a later pause does not undo that
+  performing_min_results: 30   # an ad set that reached this many results is a winner (autopause did not stop it on the way); a later pause does not undo that
   reserve_pct: 20              # of the budget left, kept unspent for cost swings and ad sets that overdeliver (first 3 weeks)
   late_reserve_pct: 10         # the same, from day late_month_from_day on: less time is left for the forecast to be wrong
   late_month_from_day: 22      # day of the month (IST) the last week starts
