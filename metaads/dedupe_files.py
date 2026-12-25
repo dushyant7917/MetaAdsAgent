@@ -157,7 +157,9 @@ def main(argv: list[str] | None = None) -> int:
         argv, label="duplicate files", description="Replace copies on disk by references to the file that stays.",
         apply_help="really change the database and delete (default: dry run, only report)", lock_name="old_data.lock",
         heartbeat_env="HEALTHCHECK_URL_DEDUPE_FILES",
-        run=lambda settings, apply, heartbeat: run_job(settings, JobStore(settings.paths.db), apply))
+        run=lambda settings, apply, heartbeat: max(
+            (run_job(app_settings, store, apply) for app_settings, store in jobrunner.app_stores(settings, os.environ).values()),
+            default=0))
 
 
 if __name__ == "__main__":

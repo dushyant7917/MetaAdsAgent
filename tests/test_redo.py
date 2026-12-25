@@ -103,7 +103,7 @@ def test_a_different_body_only_rejoins_the_existing_hook(env):
     assert fakes.calls == {"image": 1, "video": 1}
     new = p.store.get_job(done["job_id"])
     assert (new["redo_of"], new["reused_stages"]) == (job, 5)                          # the five hook files are the old ad's
-    assert not [f for f in (Path(env[0].paths.work_dir) / done["job_id"]).iterdir()]   # nothing was copied into its folder
+    assert not list((Path(env[0].paths.work_dir) / done["job_id"]).iterdir())   # nothing was copied into its folder
 
 
 def test_new_spoken_text_keeps_the_image_and_estimates_the_duration_again(env):

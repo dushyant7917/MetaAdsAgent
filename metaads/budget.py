@@ -1,9 +1,11 @@
 """Daily job that raises the budget of ACTIVE ad sets that are doing well. Fixed rules only: no Hermes, no LLM.
+Only the ad sets of campaigns that allow it (`raise_budget` of their template: per-language ABO campaigns; test and
+scale campaigns have fixed budgets) are looked at.
 
 An ad set is raised by `increase_pct` when it is ACTIVE and either
   1. this tool last raised it at least `min_hours_between` hours ago, or
   2. this tool never raised it and it has at least `min_results_first_increase` results (learning phase over).
-Meta calls per run: ONE read (every ACTIVE ad set of the account with its daily budget and lifetime conversions nested
+Meta calls per app and run: ONE read (every ACTIVE ad set of the account with its daily budget and lifetime conversions nested
 in) and, only when something is due and --apply is given, ONE batch write. The time of each increase is kept in the
 `budget_increases` table of the jobs database (budget changes made by hand in Ads Manager are not seen).
 Run it with `python -m metaads.budget` (dry run) or `... --apply` (raises for real); scripts/install_budget_increase_timer.sh
@@ -16,10 +18,11 @@ import os
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Mapping
 
 from . import jobrunner
-from .adaccount import fetch_adsets, insights_field, make_client, managed_account, managed_rows, sum_action
+from .accounts import Account, load_accounts
+from .adaccount import campaign_rows, fetch_adsets, insights_field, sum_action
 from .config import Settings
 from .jobs import JobStore
 from .messages import RAISED, WARN, blocks, entry, headline
@@ -29,7 +32,6 @@ from .notify import Notifier, TelegramNotifier
 from .rules import decide, new_budget
 
 log = logging.getLogger("metaads.budget")
-
 
 
 @dataclass
@@ -56,20 +58,25 @@ def raise_op(name: str, adset_id: str, budget: int) -> dict:
 
 
 class BudgetRaiser:
-    def __init__(self, settings: Settings, client: GraphClient, account_id: str, campaigns: dict[str, str],
-                 store: JobStore, clock: Callable[[], float] = time.time):
+    def __init__(self, account: Account, client: GraphClient, store: JobStore,
+                 clock: Callable[[], float] = time.time):
+        self.account, self.client, self.store, self.clock = account, client, store, clock
+        settings = account.settings
         self.rules = settings.budget_increase
         self.result_action_type = settings.autopause.result_action_type     # "results" means the same as in autopause
         self.metric_field = settings.autopause.metric_field
         self.adset_fields = f"id,name,campaign_id,daily_budget,{insights_field(settings, self.metric_field)}"
-        self.client, self.account_id, self.campaigns, self.store, self.clock = client, account_id, campaigns, store, clock
 
     def run(self, apply: bool) -> RunResult:
+        account = self.account
+        account.require_campaigns()
+        account_id = account.ad_account_id
         out = RunResult()
         now = self.clock()
         last = self.store.last_budget_increases()
-        for language, row, insights in managed_rows(fetch_adsets(self.client, self.account_id, self.adset_fields),
-                                                    self.campaigns):
+        campaigns = [c for c in account.open_campaigns() if c.raise_budget]
+        rows = fetch_adsets(self.client, account_id, self.adset_fields) if campaigns else []
+        for language, _, row, insights in campaign_rows(account, rows, campaigns, "id"):
             out.checked += 1
             adset_id, name = str(row["id"]), row.get("name", "")
             results = sum_action(insights.get(self.metric_field), self.result_action_type)
@@ -117,11 +124,13 @@ def report_text(result: RunResult, apply: bool) -> str | None:
     return blocks(head if shown else None, *items, *problems)
 
 
-def run_job(settings: Settings, make_client: Callable[[], GraphClient], notifier: Notifier, environ, store: JobStore,
-            apply: bool, heartbeat: str, clock: Callable[[], float] = time.time) -> int:
+def run_job(settings: Settings, make_client: Callable[[Account], GraphClient], notifier: Notifier,
+            environ: Mapping[str, str], make_store: Callable[[Account], JobStore], apply: bool, heartbeat: str,
+            clock: Callable[[], float] = time.time) -> int:
     def execute() -> RunResult:
-        account_id, campaigns = managed_account(settings, environ)
-        return BudgetRaiser(settings, make_client(), account_id, campaigns, store, clock).run(apply)
+        accounts = load_accounts(settings, environ)
+        return jobrunner.run_each(RunResult, accounts,
+                                  lambda a: BudgetRaiser(a, make_client(a), make_store(a), clock).run(apply))
 
     return jobrunner.run_job(
         "Budget increase", heartbeat, notifier, execute,
@@ -135,9 +144,8 @@ def main(argv: list[str] | None = None) -> int:
         argv, label="budget", description="Raise the budget of well-performing Meta ad sets by fixed rules.",
         apply_help="really raise budgets (default: dry run, only report)", lock_name="budget.lock",
         heartbeat_env="HEALTHCHECK_URL_BUDGET_INCREASE",
-        run=lambda settings, apply, heartbeat: run_job(settings, lambda: make_client(settings),
-                                                       TelegramNotifier.from_env(), os.environ,
-                                                       JobStore(settings.paths.db), apply, heartbeat))
+        run=lambda settings, apply, heartbeat: run_job(settings, Account.client, TelegramNotifier.from_env(),
+                                                       os.environ, lambda a: JobStore.for_settings(a.settings), apply, heartbeat))
 
 
 if __name__ == "__main__":

@@ -112,7 +112,7 @@ def plan_poster_window(spoken_text: str, language: str, words: list[dict], clip_
                        settings: Settings | None = None, llm: LLMFn | None = None,
                        product: dict | None = None, guidance: str | None = None) -> PlanResult:
     s = settings or load_settings()
-    product = product or load_product()
+    product = product or load_product(s)
     notes: list[str] = []
     if not words:                       # nothing was transcribed: there is nothing to ask the LLM or search
         return _default_plan(clip_duration, s, ["No words were recognized; using the middle of the clip"])

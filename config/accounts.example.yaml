@@ -1,0 +1,33 @@
+# Copy to config/accounts.yaml (gitignored) to describe more than the one app that .env describes. Without that file
+# there is one app, `default`: env_prefix META_, its campaigns META_CAMPAIGN_ID_<LANGUAGE> from .env, upload_to ask.
+# Campaigns and ad sets are created in Meta by you; write their ids here. Read on every run (also settings.yaml and `overrides`): no restart needed.
+# Check the ids against Meta:   uv run python -m metaads.accounts --check
+# Make the per-language ad sets of test/scale campaigns (prints the `adsets:` lines to paste here):
+#   uv run python -m metaads.setup_adsets            (dry run)       ... --apply (creates them)
+
+# SEVERAL APPS: each needs its own database and folders under `overrides: paths:` (db, work_dir, hooks_dir, ads_dir; also
+# body_dir and poster_dir for its own videos), and settings.yaml must set paths.shared_db (the same for all: the daily
+# video cap is counted there across apps). Loading the file fails with a message naming what is shared or missing.
+# An app with another product also sets `overrides: product_file:` to its own file like config/product.yaml.
+
+accounts:
+  dailystory:                    # a key of your choice, one per app
+    env_prefix: META_            # secrets and ids of this app in .env: <prefix>ACCESS_TOKEN, AD_ACCOUNT_ID, PAGE_ID, APP_ID,
+                                 # STORE_URL, IG_USER_ID and the language campaigns <prefix>CAMPAIGN_ID_<LANGUAGE>
+    upload_to: ask               # ask: every daily plan asks where to publish. A campaign key (or a template name such
+                                 # as per_language_abo) sends every new ad there without asking.
+    campaigns:                   # besides the language campaigns of .env (those need no entry)
+      - key: test                # your name for it; what you answer when asked where to publish
+        template: test_cbo       # campaign_templates in settings.yaml: test_cbo, test_abo, scale_cbo, per_language_abo
+        id: "120000000000001"
+        status: active           # active | retired (retired: nothing new goes there; keep it until the month ends,
+                                 # its spend still counts in the month's total)
+        promote_to: scale        # key of the campaign its winners are moved to
+        adsets: {hi: "120000000000011", ta: "120000000000012"}     # the ad set of each language in this campaign
+      - key: scale
+        template: scale_cbo
+        id: "120000000000002"
+        adsets: {hi: "120000000000021", ta: "120000000000022"}
+    overrides:                   # values of settings.yaml that differ for this app (same names, same nesting)
+      meta:
+        cost_per_result_goal: 10000   # paise (Rs 100); leave it out (or null) for no target CPR

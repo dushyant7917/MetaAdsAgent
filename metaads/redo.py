@@ -21,7 +21,6 @@ from typing import Any
 from . import hookfiles, media
 from .durations import DurationEstimateError
 from .jobs import FORMAT_IMAGE, FORMAT_VIDEO, REVIEW_PENDING, REVIEW_REDONE
-from .media import PosterWindow
 from .pipeline import Pipeline, ValidationError
 
 STAGES, FILES = hookfiles.STAGES, hookfiles.HOOK_FILES
@@ -249,7 +248,7 @@ class RedoPlanner:
                     "thumbnail_text": a["new_thumbnail_text"] or job["thumbnail_text"],
                     "body": a["new_body"] or job["body"], "duration": a["duration"] or job["duration"],
                     "estimate": job["estimate"], "redo_of": job["id"], "review": REVIEW_PENDING,
-                    "ad_format": a.get("format", FORMAT_VIDEO)}
+                    "ad_format": a.get("format", FORMAT_VIDEO), "target_campaign": job.get("target_campaign")}
             if not is_image_ad:                                          # the hook may have launched since the plan
                 self.p.check_new_hook(item["language"], item["spoken_text"], item["thumbnail_text"], item["body"])
             if is_image_ad:

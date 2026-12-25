@@ -127,7 +127,7 @@ class GraphClient:
             if not ops:
                 continue
             data = self._call(lambda: self.http.post(self.base + "/", data={"batch": json.dumps(ops)}))
-            for op, item in zip(ops, data):
+            for op, item in zip(ops, data, strict=False):      # Meta answers every op, a short answer leaves the rest without a result
                 out[op["name"]] = _batch_result(item)
         return out
 
@@ -236,12 +236,21 @@ def build_attribution_spec(cfg: Any) -> list[dict[str, Any]]:
 
 
 def build_adset_fields(cfg: Any, name: str, campaign_id: str, start_time: str, targeting: dict[str, Any],
-                       app_id: str, store_url: str, cost_cap: bool) -> dict[str, str]:
-    """cost_cap=True: Meta's cost cap at settings.meta.cost_per_result_goal (the target CPR). False: lowest cost, no target CPR."""
-    bid = ({"bid_strategy": "COST_CAP", "bid_amount": str(cfg.cost_per_result_goal)} if cost_cap
-           else {"bid_strategy": "LOWEST_COST_WITHOUT_CAP"})
+                       app_id: str, store_url: str, cost_cap: bool, campaign_budget: bool = False) -> dict[str, str]:
+    """cost_cap=True: Meta's cost cap at settings.meta.cost_per_result_goal (the target CPR; ValueError when the app has
+    none). False: lowest cost, no target CPR. campaign_budget=True (an ad set of a CBO campaign): the campaign holds the
+    budget and the bid strategy, so the ad set gets neither; only when that strategy is a cost cap (cost_cap=True) the
+    ad set carries the cap amount, which Meta wants on the ad set."""
+    if cost_cap and not cfg.cost_per_result_goal:
+        raise ValueError("this app has no target cost per result (meta.cost_per_result_goal)")
+    if campaign_budget:
+        bid, budget = ({"bid_amount": str(cfg.cost_per_result_goal)} if cost_cap else {}), {}
+    else:
+        bid = ({"bid_strategy": "COST_CAP", "bid_amount": str(cfg.cost_per_result_goal)} if cost_cap
+               else {"bid_strategy": "LOWEST_COST_WITHOUT_CAP"})
+        budget = {"daily_budget": str(cfg.daily_budget)}
     return {
-        "name": name, "campaign_id": campaign_id, "daily_budget": str(cfg.daily_budget),
+        "name": name, "campaign_id": campaign_id, **budget,
         "billing_event": "IMPRESSIONS", "optimization_goal": "OFFSITE_CONVERSIONS",
         **bid, "start_time": start_time, "status": "ACTIVE",
         "destination_type": "APP",

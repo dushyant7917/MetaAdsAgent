@@ -1,3 +1,4 @@
+import copy
 import json
 from urllib.parse import parse_qs
 
@@ -5,13 +6,15 @@ import httpx
 import pytest
 
 from metaads import jobrunner
-from metaads.adaccount import campaign_languages
 from metaads.autopause import run_job
 from metaads.rules import evaluate
-from metaads.config import load_settings
+from metaads.config import Settings, load_settings
 from metaads.meta import GraphClient
 
 S = load_settings()
+_shared = copy.deepcopy(S.to_dict())
+_shared["paths"]["shared_db"] = "/tmp/shared.db"      # several apps count the video cap in one database
+S = Settings(_shared)
 RULES = S.autopause
 ENV = {"META_AD_ACCOUNT_ID": "act_111", "META_CAMPAIGN_ID_HINDI": "c-hi", "META_CAMPAIGN_ID_TAMIL": "c-ta"}
 
@@ -35,11 +38,6 @@ def test_pause_rules_at_every_band_edge(results, spend, pause):
 def test_only_the_matching_band_counts():
     # 12 results at cpr 125 is over the >=20 limit (120) but that band does not apply: the 10-19 limit is 130
     assert evaluate(12, 12 * 125, RULES) is None
-
-
-def test_campaigns_come_from_all_language_env_vars_and_unset_ones_are_skipped():
-    assert campaign_languages(S, ENV) == {"c-hi": "Hindi", "c-ta": "Tamil"}
-    assert campaign_languages(S, {}) == {}
 
 
 def row(adset_id, campaign, spend, results, name=None, action="start_trial_total"):
@@ -91,7 +89,7 @@ class Notes:
 
 
 def go(fake, apply, notes, env=ENV):
-    client = lambda: GraphClient.from_settings("tok", load_settings(), transport=httpx.MockTransport(fake), sleep=lambda x: None, backoff=0)
+    client = lambda account: GraphClient.from_settings("tok", load_settings(), transport=httpx.MockTransport(fake), sleep=lambda x: None, backoff=0)
     return run_job(S, client, notes, env, apply, "https://hc-ping.com/x")
 
 
@@ -160,3 +158,136 @@ def test_no_campaign_ids_fails_instead_of_silently_doing_nothing(pings):
     notes = Notes()
     code = go(fake, True, notes, env={"META_AD_ACCOUNT_ID": "111"})
     assert code == 1 and fake.reads == [] and "META_CAMPAIGN_ID" in notes.texts[0] and pings == ["/start", "/fail"]
+
+
+# ---------- ads, strategies and several apps ----------
+import time
+from datetime import datetime, timezone
+
+from metaads.accounts import ACCOUNTS_FILE_ENV
+from metaads.config import Settings, deep_merge
+from metaads.rules import profile_rules
+
+
+class PerEdge(FakeMeta):
+    """Answers each read by the edge it asks (act_111/adsets, act_111/ads) and keeps the batch behaviour of FakeMeta."""
+    def __init__(self, edges, **kw):
+        super().__init__([[]], **kw)
+        self.edges = edges
+
+    def __call__(self, req):
+        if req.method != "GET":
+            return super().__call__(req)
+        self.reads.append({"path": req.url.path, **dict(req.url.params)})
+        return httpx.Response(200, json={"data": self.edges.get(req.url.path.rsplit("/", 1)[-1], []), "paging": {}})
+
+
+def ad_row(ad_id, campaign, adset, spend, results, hours_old=100, name=None):
+    created = datetime.fromtimestamp(time.time() - hours_old * 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+    return {**row(ad_id, campaign, spend, results, name=name or f"ad {ad_id}"), "adset_id": adset, "created_time": created}
+
+
+def apps(tmp_path, campaigns, upload_to="ask"):
+    path = tmp_path / "accounts.yaml"
+    path.write_text(f"accounts:\n  app:\n    upload_to: {upload_to}\n    campaigns:\n{campaigns}\n")
+    return {**ENV, ACCOUNTS_FILE_ENV: str(path)}
+
+
+TEST_AND_SCALE = """      - {key: test, template: test_cbo, id: t1, promote_to: scale, adsets: {hi: t-hi, ta: t-ta}}
+      - {key: scale, template: scale_cbo, id: s1, adsets: {hi: s-hi, ta: s-ta}}
+      - {key: old, template: test_cbo, id: t0, status: retired, adsets: {hi: o-hi}}"""
+
+
+def test_ads_of_a_test_campaign_are_paused_one_by_one_by_the_same_rules(pings, tmp_path):
+    fake = PerEdge({"ads": [ad_row("a1", "t1", "t-hi", 200, 0),             # no results, spend 200 > 150: pause
+                            ad_row("a2", "t1", "t-hi", 100, 0),             # keep
+                            ad_row("a3", "t1", "t-ta", 1400, 10),           # cpr 140 > 130: pause
+                            ad_row("a4", "t0", "o-hi", 999, 0),             # a retired campaign: not looked at
+                            ad_row("a5", "other", "x", 999, 0)]})           # a campaign of nobody
+    code = go(fake, True, Notes(), env=apps(tmp_path, TEST_AND_SCALE))
+    assert code == 0
+    ad_reads = [r for r in fake.reads if r["path"].endswith("/ads")]
+    assert len(fake.reads) == len(ad_reads) + 1                              # one read of the ad sets (the language campaigns of .env), one of the ads
+    assert "adset_id,created_time," in ad_reads[0]["fields"] and "date_preset(maximum)" in ad_reads[0]["fields"]
+    assert [(op["relative_url"], op["body"]) for op in fake.batches[0]] == [("a1", "status=PAUSED"), ("a3", "status=PAUSED")]
+
+
+def test_ad_sets_and_ads_flagged_in_one_run_go_in_one_batch(pings, tmp_path):
+    fake = PerEdge({"adsets": [row("1", "c-hi", 200, 0)], "ads": [ad_row("a1", "t1", "t-hi", 200, 0)]})
+    assert go(fake, True, Notes(), env=apps(tmp_path, TEST_AND_SCALE)) == 0
+    assert len(fake.reads) == 2 and len(fake.batches) == 1
+    assert [op["relative_url"] for op in fake.batches[0]] == ["1", "a1"]
+
+
+def test_an_app_with_only_ad_campaigns_does_not_read_ad_sets(pings, tmp_path):
+    env = {"META_AD_ACCOUNT_ID": "111", ACCOUNTS_FILE_ENV: apps(tmp_path, TEST_AND_SCALE)[ACCOUNTS_FILE_ENV]}
+    fake = PerEdge({"ads": [ad_row("a1", "t1", "t-hi", 200, 0)]})
+    assert go(fake, True, Notes(), env=env) == 0
+    assert [r["path"].rsplit("/", 1)[-1] for r in fake.reads] == ["ads"] and len(fake.batches) == 1
+
+
+def test_ads_in_a_scale_campaign_are_paused_by_the_same_thresholds_as_everything_else(pings, tmp_path):
+    fake = PerEdge({"ads": [ad_row("s-bad", "s1", "s-hi", 200, 0, hours_old=1),         # no results, spend 200 > 150: pause, however new
+                            ad_row("s-ok", "s1", "s-hi", 100, 0, hours_old=1),
+                            ad_row("s-cpr", "s1", "s-ta", 1400, 10),                    # cpr 140 > 130: pause
+                            ad_row("t-bad", "t1", "t-hi", 200, 0, hours_old=1)]})       # the same in a test campaign
+    assert go(fake, True, Notes(), env=apps(tmp_path, TEST_AND_SCALE)) == 0
+    assert [op["relative_url"] for op in fake.batches[0]] == ["s-bad", "s-cpr", "t-bad"]
+
+
+def test_rule_profiles_are_the_autopause_values_with_the_profile_laid_over_them():
+    default = profile_rules(RULES, "default")
+    assert "profiles" not in default.to_dict() and default.cpr_bands == RULES.cpr_bands
+    assert profile_rules(RULES, "test").to_dict() == default.to_dict() == profile_rules(RULES, "scale").to_dict()
+    own = Settings(deep_merge(RULES.to_dict(), {"profiles": {"scale": {"zero_results_max_spend": 400}}}))
+    assert profile_rules(own, "scale").zero_results_max_spend == 400 and profile_rules(own, "scale").cpr_bands == RULES.cpr_bands
+    assert profile_rules(own, "default").zero_results_max_spend == 150
+    with pytest.raises(KeyError, match="no rule profile 'nope'"):
+        profile_rules(RULES, "nope")
+
+
+def test_the_starved_rule_applies_only_to_ads_that_have_an_age():
+    rules = Settings(deep_merge(RULES.to_dict(), {"starved_after_hours": 72, "starved_below_spend": 30}))
+    assert evaluate(0, 500, rules) is not None                                    # an ad set (no age): the plain limit
+    assert evaluate(0, 500, rules, age_hours=1) is not None                       # a new ad over the limit is paused too
+    assert evaluate(0, 20, rules, age_hours=71) is None                           # starved, but not for long enough
+    assert "not being given any budget" in evaluate(0, 20, rules, age_hours=72)   # given nothing for 72 hours
+    assert evaluate(0, 30, rules, age_hours=72) is None                           # spent enough
+    assert evaluate(1, 20, rules, age_hours=72) is None                           # it has a result: not starved
+    assert evaluate(0, 20, RULES, age_hours=1000) is None                         # starved rule is off unless configured
+
+
+def apps_file(tmp_path, apps: dict[str, str]):
+    """accounts.yaml of several apps (key -> extra fields), each with its own database and folders as the registry requires."""
+    path = tmp_path / "accounts.yaml"
+    path.write_text("accounts:\n" + "".join(
+        f"  {key}:\n    {extra}\n    overrides: {{paths: {{db: {tmp_path}/{key}/db, work_dir: {tmp_path}/{key}/w, "
+        f"hooks_dir: {tmp_path}/{key}/h, ads_dir: {tmp_path}/{key}/a}}}}\n" for key, extra in apps.items()))
+    return path
+
+
+def test_each_app_is_paused_with_its_own_token_and_one_failing_app_does_not_stop_the_others(pings, tmp_path):
+    path = apps_file(tmp_path, {"good": "env_prefix: META_", "bad": "env_prefix: BAD_"})
+    env = {**ENV, "BAD_AD_ACCOUNT_ID": "9", "BAD_CAMPAIGN_ID_HINDI": "b-hi", ACCOUNTS_FILE_ENV: str(path)}
+    fake = FakeMeta([[row("1", "c-hi", 200, 0)]])
+    notes = Notes()
+    tokens = []
+
+    def client(account):
+        tokens.append(account.key)
+        if account.key == "bad":
+            raise RuntimeError("BAD_ACCESS_TOKEN is not set")
+        return GraphClient.from_settings("tok", S, transport=httpx.MockTransport(fake), sleep=lambda x: None, backoff=0)
+    code = run_job(S, client, notes, env, True, "https://hc-ping.com/x")
+    assert code == 1 and tokens == ["good", "bad"] and pings == ["/start", "/fail"]
+    assert [op["relative_url"] for op in fake.batches[0]] == ["1"]                 # the good app was still paused
+    assert notes.texts == ["⚠️ bad: BAD_ACCESS_TOKEN is not set"]
+
+
+def test_when_every_app_fails_the_run_fails_with_all_their_messages(pings, tmp_path):
+    path = apps_file(tmp_path, {"a": "env_prefix: META_", "b": "env_prefix: B_"})
+    notes = Notes()
+    code = run_job(S, lambda account: (_ for _ in ()).throw(RuntimeError(f"no token for {account.key}")), notes,
+                   {**ENV, ACCOUNTS_FILE_ENV: str(path)}, True, "https://hc-ping.com/x")
+    assert code == 1 and pings == ["/start", "/fail"]
+    assert "Auto-pause failed" in notes.texts[0] and "a: no token for a" in notes.texts[0] and "b: no token for b" in notes.texts[0]

@@ -5,6 +5,8 @@
 # scripts/redeploy.sh after changing the skill text.
 #   scripts/install_daily_plan_cron.sh           install (or replace) the job
 #   scripts/install_daily_plan_cron.sh --run     also run it once right now (a real plan: reads Meta, no ads are made)
+# With several apps (config/accounts.yaml) install one job per app, each named after it:
+#   APP=dailystory scripts/install_daily_plan_cron.sh        (the job is daily-ad-plan-dailystory)
 set -euo pipefail
 
 source "$(dirname "$0")/lib.sh"
@@ -16,6 +18,10 @@ JOB=daily-ad-plan
 # move every profile's jobs; metaads.schedule turns the IST time into the equivalent UTC cron expression.
 SCHEDULE="$(schedule plan-cron)"
 PROMPT="Run the daily ad plan: follow the ad-daily-plan skill, part 1 (the scheduled run)."
+if [ -n "${APP:-}" ]; then
+  JOB="daily-ad-plan-$APP"
+  PROMPT="Run the daily ad plan for app $APP: follow the ad-daily-plan skill, part 1 (the scheduled run), passing account=\"$APP\" to every tool."
+fi
 
 # The owner's chat: the first Telegram user in the repo .env (the same one the finished ads are delivered to).
 OWNER="$(sed -n 's/^TELEGRAM_ALLOWED_USERS=\([^,# ]*\).*/\1/p' "$REPO/.env" | head -1 | tr -d "'\"")"

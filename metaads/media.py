@@ -30,7 +30,7 @@ class PosterWindow:
 
 def _run(cmd: list[str], timeout: float | None = None) -> str:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         raise MediaError(f"{Path(cmd[0]).name} did not finish within {timeout:.0f}s") from None
     if proc.returncode != 0:

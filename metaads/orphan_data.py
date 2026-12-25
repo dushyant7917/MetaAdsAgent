@@ -16,11 +16,12 @@ scripts/install_orphan_data_cleanup_timer.sh schedules it.
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, Mapping
 
 from . import jobrunner
 from .config import Settings
@@ -95,12 +96,20 @@ class OrphanCleaner:
         return out
 
 
-def run_job(settings: Settings, notifier: Notifier, store: JobStore, apply: bool, heartbeat: str,
-            clock: Callable[[], float] = time.time) -> int:
+def run_apps_job(apps: Mapping[str, tuple[Settings, JobStore]], notifier: Notifier, apply: bool, heartbeat: str,
+                 clock: Callable[[], float] = time.time) -> int:
+    """The cleanup of every app (key -> its settings and database): one report, one heartbeat."""
+    settings = next(iter(apps.values()))[0]
     return jobrunner.run_job(
-        LABEL, heartbeat, notifier, lambda: OrphanCleaner(settings, store, clock).run(apply),
+        LABEL, heartbeat, notifier,
+        lambda: jobrunner.run_each(RunResult, apps, lambda app: OrphanCleaner(app[0], app[1], clock).run(apply)),
         summary=lambda r: f"checked {r.checked}, orphans {len(r.orphans)}, deleted {len(r.deleted)}, errors {len(r.errors)}",
         report=lambda r: report_text(LABEL, r.deleted if apply else r.orphans, r.errors, apply, settings))
+
+
+def run_job(settings: Settings, notifier: Notifier, store: JobStore, apply: bool, heartbeat: str,
+            clock: Callable[[], float] = time.time) -> int:
+    return run_apps_job({"app": (settings, store)}, notifier, apply, heartbeat, clock)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,8 +117,8 @@ def main(argv: list[str] | None = None) -> int:
         argv, label="orphan data", description="Delete the files and folders on disk that no ad points to.",
         apply_help="really delete (default: dry run, only report)", lock_name="orphan_data.lock",
         heartbeat_env="HEALTHCHECK_URL_ORPHAN_DATA_CLEANUP",
-        run=lambda settings, apply, heartbeat: run_job(settings, TelegramNotifier.from_env(), JobStore(settings.paths.db),
-                                                       apply, heartbeat))
+        run=lambda settings, apply, heartbeat: run_apps_job(jobrunner.app_stores(settings, os.environ),
+                                                            TelegramNotifier.from_env(), apply, heartbeat))
 
 
 if __name__ == "__main__":

@@ -20,8 +20,18 @@ Meta ad text and headline are the ad's `spoken_text`.
    see what would be sent first.
    By default ad sets have **no target CPR** (lowest cost bidding). Only when the owner explicitly says to upload "with target CPR"
    (or with the cost cap), pass `cost_cap=true`. Never add it on your own and don't ask about it: no mention means no target CPR.
+   Where the ads go: an app can have several campaigns for a language (a per-language campaign, a test campaign). When
+   the owner says where ("to test", "to the per-language campaign"), pass that name as `campaign`. If the owner did not
+   and `upload_ads` answers `started: false` asking where the ads should go, ask the owner which one: never choose
+   yourself. A test campaign takes only the ad (its ad set per language already exists); a scale campaign never takes new
+   ads, winners are moved there by a timer. An upload to a test campaign cannot use `cost_cap`.
 3. If it returns `started: true`: one short line ("Uploading 3 ads to Meta"). The result arrives in the chat by
    itself (ad set and ad ids per ad, or the reason one failed). Use `get_upload_status(upload_id)` only when asked.
+   Ads for a test campaign are not sent at once: the answer lists them as `scheduled` with `publish_at`. They are uploaded
+   by a daily job at {{schedules.publish_hour_ist}}:00 IST, so they start running early in the morning. Say so ("3 ads are
+   scheduled: they go to Meta at {{schedules.publish_hour_ist}}:00 IST"); the usual result message comes then. Pass
+   `publish_now=true` only when the owner asks for them to go on Meta right now. Such an ad can still be dropped
+   (`drop_ads`) until then.
 4. If `started: false`, pass on the `error` (an unfinished ad, a language with no campaign, a missing .env value).
 5. If an upload failed, tell the owner the reason and offer to try again: calling `upload_ads` again for the same
    ads continues where it stopped and creates nothing twice.

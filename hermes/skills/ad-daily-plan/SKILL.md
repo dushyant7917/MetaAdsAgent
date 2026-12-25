@@ -14,6 +14,8 @@ owner's reply.
 ## Part 1: the scheduled run ("Run the daily ad plan")
 You are alone here: nobody answers questions. Your final reply is delivered to the owner on Telegram.
 Never call `create_ads`, `approve_ad_plan` or `upload_ads` in this run.
+If the prompt names an app ("for app dailystory"), pass `account="<that key>"` to every tool of this run; the plan you
+get back says which app it is for.
 
 1. `get_hook_brief` (the product, the style rules, the owner's sample winning hooks, the language to write in, the hooks
    already made or proposed) and `get_hook_performance` (the hooks that won and the ones that kept failing, with numbers).
@@ -44,13 +46,16 @@ None tell the owner no plan is waiting and what happened to the last one (`last_
 | reject / skip today | `reject_ad_plan(plan_id)`, one short line. Nothing is made. |
 
 ### Making the picked ads
-- `ads` has one entry `{n, language, spoken_text?, thumbnail_text?}` per hook and language the owner named, and no other.
+- `ads` has one entry `{n, language, campaign?, spoken_text?, thumbnail_text?}` per hook and language the owner named, and no other.
+  `campaign` is the campaign key the owner named for it ("1: ta, te -> test"; a campaign named for the whole reply goes on
+  every entry). The plan message lists the campaigns under "Where the ads can go". If a language has several campaigns and
+  the owner named none, the tool answers with an error that lists them: ask the owner which one, never choose yourself.
   "all" means these languages: {{ad_planning.languages}}.
 - For a language other than `{{ad_planning.plan_language}}` you translate hook #n: natural spoken language in that language's own script,
   same meaning and punch, product words in English letters. Give `thumbnail_text` too when the hook's thumbnail differs
   from its dialogue.
 - A plan is approved once: all picks of the reply go into one call.
-- If it returns `needs_confirmation` (more ads than the budget affords), send its `message` and wait. Only after the
+- If it returns `needs_confirmation` (more ads than the budget affords or than a test campaign has room for), send its `message` and wait. Only after the
   owner says yes, call again with the same `ads` and `over_budget_ok=true`. If they give a shorter list, use that.
 - Then reply with one short line ("Making 6 ads. I'll send each one for your decision."). If `errors` came back, list
   them. The ads then follow `ad-review`.

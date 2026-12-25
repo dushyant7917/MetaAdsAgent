@@ -9,10 +9,6 @@ def paise_to_inr(paise: float) -> float:
     return paise / PAISE_PER_RUPEE
 
 
-def inr_to_paise(inr: float) -> int:
-    return round(inr * PAISE_PER_RUPEE)
-
-
 def rs(amount_inr: float) -> str:
     """A rupee amount as 'Rs 1,234.50' for reports (spend and thresholds are in rupees, not paise)."""
     return f"Rs {amount_inr:,.2f}"

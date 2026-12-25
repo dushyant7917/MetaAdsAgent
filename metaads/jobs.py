@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .config import load_settings
+from .config import Settings, load_settings
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS batches (
@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY, batch_id TEXT, idx INTEGER, language TEXT, spoken_text TEXT, thumbnail_text TEXT, body TEXT,
   duration INTEGER, status TEXT, stage TEXT, error TEXT, hook_path TEXT, ad_path TEXT, attempts INTEGER DEFAULT 0,
   created REAL, updated REAL, estimate TEXT, owner TEXT, redo_of TEXT, plan_hint TEXT, review TEXT, reviewed REAL,
-  ad_format TEXT DEFAULT 'video', reused_stages INTEGER DEFAULT 0
+  ad_format TEXT DEFAULT 'video', reused_stages INTEGER DEFAULT 0, target_campaign TEXT
 );
 CREATE TABLE IF NOT EXISTS redo_plans (
   id TEXT PRIMARY KEY, job_id TEXT, args TEXT, status TEXT, created REAL
@@ -28,20 +28,30 @@ CREATE TABLE IF NOT EXISTS redo_plans (
 CREATE TABLE IF NOT EXISTS ad_plans (
   id TEXT PRIMARY KEY, created REAL, launch_day TEXT, status TEXT, items TEXT, summary TEXT
 );
-CREATE TABLE IF NOT EXISTS video_calls (ts REAL);
 CREATE TABLE IF NOT EXISTS meta_uploads (
   job_id TEXT PRIMARY KEY, upload_id TEXT, status TEXT, stage TEXT, error TEXT,
-  video_id TEXT, image_hash TEXT, adset_id TEXT, ad_id TEXT, updated REAL
+  video_id TEXT, image_hash TEXT, adset_id TEXT, ad_id TEXT, updated REAL, campaign_id TEXT
 );
 CREATE TABLE IF NOT EXISTS budget_increases (
   adset_id TEXT, ts REAL, old_budget INTEGER, new_budget INTEGER
 );
 CREATE INDEX IF NOT EXISTS budget_increases_adset ON budget_increases (adset_id, ts);
+CREATE TABLE IF NOT EXISTS promotions (
+  test_ad_id TEXT PRIMARY KEY, scale_ad_id TEXT, account TEXT, ts REAL, results INTEGER, spend REAL,
+  original_paused INTEGER DEFAULT 0
+);
 """
+
+VIDEO_CALLS_SCHEMA = "CREATE TABLE IF NOT EXISTS video_calls (ts REAL)"       # in the shared database when there is one
 
 HOOK_REUSE_ERROR = "this hook is already on Meta, so it is not used again with another body; a new ad needs a new hook"
 
-META_FIELDS = {"upload_id", "status", "stage", "error", "video_id", "image_hash", "adset_id", "ad_id"}
+# Where a job's Meta upload stands besides queued/running/done/failed: an ad for a campaign whose ad sets already exist
+# waits in the database for the daily publish job (metaads.publish), so it starts running at the same time of day as the
+# ad sets that are made new; "cancelled" is an ad the owner dropped (or sent back for a redo) while it waited.
+UPLOAD_SCHEDULED, UPLOAD_CANCELLED = "scheduled", "cancelled"
+
+META_FIELDS = {"upload_id", "status", "stage", "error", "video_id", "image_hash", "adset_id", "ad_id", "campaign_id"}
 # What the owner decided about a finished ad: None = not part of the review loop, else one of REVIEW_STATES.
 REVIEW_PENDING, REVIEW_APPROVED, REVIEW_DROPPED, REVIEW_REDONE = "pending", "approved", "dropped", "redone"
 # The daily ad plan the owner is asked to approve before any ad is made.
@@ -55,9 +65,17 @@ FORMAT_VIDEO, FORMAT_IMAGE = "video", "image"
 
 
 class JobStore:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, shared_path: str | Path | None = None):
+        """`shared_path`: the database the daily video count lives in, shared by every app so the cap holds for all of
+        them together; without it the count is kept in this database."""
         self.path = str(path)
+        self.shared_path = str(shared_path or path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.shared_path).parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._conn(self.shared_path)) as c:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute(VIDEO_CALLS_SCHEMA)
+            c.commit()
         with closing(self._conn()) as c:
             c.execute("PRAGMA journal_mode=WAL")
             c.executescript(SCHEMA)
@@ -68,14 +86,21 @@ class JobStore:
             for col, kind in (("estimate", "TEXT"), ("owner", "TEXT"), ("redo_of", "TEXT"), ("plan_hint", "TEXT"),
                               ("review", "TEXT"), ("reviewed", "REAL"), ("thumbnail_text", "TEXT"),
                               ("ad_format", "TEXT DEFAULT 'video'"),
-                              ("reused_stages", "INTEGER DEFAULT 0")):
+                              ("reused_stages", "INTEGER DEFAULT 0"), ("target_campaign", "TEXT")):
                 if col not in have:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {kind}")    # database created before this column
+            if "campaign_id" not in {r["name"] for r in c.execute("PRAGMA table_info(meta_uploads)")}:
+                c.execute("ALTER TABLE meta_uploads ADD COLUMN campaign_id TEXT")      # database created before this column
             c.execute("UPDATE jobs SET thumbnail_text = spoken_text WHERE thumbnail_text IS NULL")
             c.commit()
 
-    def _conn(self) -> sqlite3.Connection:
-        c = sqlite3.connect(self.path, timeout=load_settings().timeouts.database)
+    @classmethod
+    def for_settings(cls, settings: Settings) -> "JobStore":
+        """The store of one app: its own database, the video count in paths.shared_db when that is set."""
+        return cls(settings.paths.db, settings.paths.get("shared_db"))
+
+    def _conn(self, path: str | None = None) -> sqlite3.Connection:
+        c = sqlite3.connect(path or self.path, timeout=load_settings().timeouts.database)
         c.row_factory = sqlite3.Row
         return c
 
@@ -90,12 +115,12 @@ class JobStore:
                 job_id = f"{batch_id}-{idx + 1}"
                 job_ids.append(job_id)
                 c.execute("INSERT INTO jobs (id,batch_id,idx,language,spoken_text,thumbnail_text,body,duration,status,"
-                          "stage,created,updated,estimate,owner,redo_of,plan_hint,review,ad_format,reused_stages) "
-                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          "stage,created,updated,estimate,owner,redo_of,plan_hint,review,ad_format,reused_stages,"
+                          "target_campaign) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (job_id, batch_id, idx, it["language"], it["spoken_text"], it["thumbnail_text"], it.get("body"),
                            it.get("duration"), "queued", "queued", now, now, it.get("estimate"), owner,
                            it.get("redo_of"), it.get("plan_hint"), it.get("review"),
-                           it.get("ad_format", FORMAT_VIDEO), it.get("reused_stages", 0)))
+                           it.get("ad_format", FORMAT_VIDEO), it.get("reused_stages", 0), it.get("target_campaign")))
         return batch_id, job_ids
 
     def update_job(self, job_id: str, **fields: Any) -> None:
@@ -106,6 +131,12 @@ class JobStore:
         cols = ", ".join(f"{k}=?" for k in fields)
         with closing(self._conn()) as c, c:
             c.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*fields.values(), job_id))
+
+    def set_target_campaign(self, job_id: str, campaign_key: str) -> None:
+        """The campaign the owner's ad is uploaded to. Like relink_files it leaves `updated` alone: the cleanup counts
+        days from it."""
+        with closing(self._conn()) as c, c:
+            c.execute("UPDATE jobs SET target_campaign=? WHERE id=?", (campaign_key, job_id))
 
     def relink_files(self, job_id: str, **fields: Any) -> None:
         """Point a job at files that already exist elsewhere (reused_stages, ad_path, hook_path). Unlike update_job it
@@ -194,11 +225,11 @@ class JobStore:
             return cur.rowcount == 1
 
     def record_video_made(self) -> None:
-        with closing(self._conn()) as c, c:
+        with closing(self._conn(self.shared_path)) as c, c:
             c.execute("INSERT INTO video_calls VALUES (?)", (time.time(),))
 
     def videos_made_since(self, since: float) -> int:
-        with closing(self._conn()) as c:
+        with closing(self._conn(self.shared_path)) as c:
             return c.execute("SELECT COUNT(*) FROM video_calls WHERE ts>=?", (since,)).fetchone()[0]
 
     def videos_made_today(self) -> int:
@@ -217,6 +248,29 @@ class JobStore:
         with closing(self._conn()) as c, c:
             c.execute("INSERT INTO budget_increases VALUES (?,?,?,?)",
                       (adset_id, time.time() if ts is None else ts, old_budget, new_budget))
+
+    # ---- promotions made by metaads.promotion: a test ad that won and the ad made from it in the scale campaign
+    def promoted_ids(self) -> set[str]:
+        """Ids of the test ads that were promoted already (they never are again)."""
+        with closing(self._conn()) as c:
+            return {r["test_ad_id"] for r in c.execute("SELECT test_ad_id FROM promotions")}
+
+    def record_promotion(self, test_ad_id: str, scale_ad_id: str, account: str, results: int, spend: float,
+                         ts: float | None = None) -> None:
+        with closing(self._conn()) as c, c:
+            c.execute("INSERT INTO promotions (test_ad_id, scale_ad_id, account, ts, results, spend) VALUES (?,?,?,?,?,?)",
+                      (test_ad_id, scale_ad_id, account, time.time() if ts is None else ts, results, spend))
+
+    def unpaused_promotions(self, account: str) -> list[str]:
+        """Test ads of `account` whose promotion is recorded but whose original has not been paused yet (the pause
+        failed or the run stopped before it): promotion retries them."""
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT test_ad_id FROM promotions WHERE account = ? AND original_paused = 0", (account,))
+            return [r["test_ad_id"] for r in rows]
+
+    def mark_original_paused(self, test_ad_id: str) -> None:
+        with closing(self._conn()) as c, c:
+            c.execute("UPDATE promotions SET original_paused = 1 WHERE test_ad_id = ?", (test_ad_id,))
 
     # ---- Meta uploads: what already exists on Meta for a job, so a rerun never repeats a call or an entity
     def upsert_meta_upload(self, job_id: str, **fields: Any) -> None:
@@ -242,6 +296,13 @@ class JobStore:
         with closing(self._conn()) as c:
             rows = c.execute("SELECT j.*, u.status AS upload_status, u.updated AS upload_updated, u.ad_id AS ad_id "
                              "FROM jobs j LEFT JOIN meta_uploads u ON u.job_id = j.id ORDER BY j.created, j.idx").fetchall()
+        return [dict(r) for r in rows]
+
+    def scheduled_jobs(self) -> list[dict[str, Any]]:
+        """The ads waiting for the publish job: their job rows (oldest first)."""
+        with closing(self._conn()) as c:
+            rows = c.execute("SELECT j.* FROM jobs j JOIN meta_uploads u ON u.job_id = j.id WHERE u.status = ? "
+                             "ORDER BY j.created, j.idx", (UPLOAD_SCHEDULED,)).fetchall()
         return [dict(r) for r in rows]
 
     def meta_uploads_for(self, upload_id: str) -> list[dict[str, Any]]:
@@ -306,9 +367,10 @@ class JobStore:
     # ---- the hooks behind the ad sets on Meta
     def uploaded_jobs(self) -> list[dict[str, Any]]:
         """Jobs that have an ad set on Meta: language code, both hook texts, body (None = default), format, made-at
-        time and ad set id."""
+        time, ad set id, ad id and campaign id (those two are empty for ads uploaded before they were recorded)."""
         with closing(self._conn()) as c:
-            rows = c.execute("SELECT j.language, j.spoken_text, j.thumbnail_text, j.body, j.ad_format, j.created, u.adset_id "
+            rows = c.execute("SELECT j.language, j.spoken_text, j.thumbnail_text, j.body, j.ad_format, j.created, u.adset_id, "
+                             "u.ad_id, u.campaign_id "
                              "FROM jobs j "
                              "JOIN meta_uploads u ON u.job_id = j.id WHERE u.adset_id IS NOT NULL").fetchall()
         return [dict(r) for r in rows]
@@ -316,11 +378,11 @@ class JobStore:
     def reuses_launched_hook(self, language: str, spoken_text: str, thumbnail_text: str, body: str | None,
                              default_body: str) -> bool:
         """True when this hook is on Meta or on its way there, but never with this body: such an ad is not made (every
-        new ad has a new hook). A body of None is the default body. An upload counts from the moment it is queued: its
-        ad set is only created after the videos are processed."""
+        new ad has a new hook). A body of None is the default body. An upload counts from the moment it is queued (or
+        scheduled for the publish job): its ad set is only created after the videos are processed."""
         with closing(self._conn()) as c:
             rows = c.execute("SELECT j.body FROM jobs j JOIN meta_uploads u ON u.job_id = j.id "
-                             "WHERE (u.adset_id IS NOT NULL OR u.status IN ('queued', 'running')) "
+                             f"WHERE (u.adset_id IS NOT NULL OR u.status IN ('queued', 'running', '{UPLOAD_SCHEDULED}')) "
                              "AND j.language = ? AND j.spoken_text = ? AND j.thumbnail_text = ?",
                              (language, spoken_text, thumbnail_text)).fetchall()
         launched = {r["body"] or default_body for r in rows}

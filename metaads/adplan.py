@@ -6,9 +6,10 @@ ad_planning.daily_hooks hooks in ad_planning.plan_language; `propose` checks the
 and duplicates. How many ads the budget affords comes from metaads.planning, never from the LLM. The plan lives in the
 jobs database (table ad_plans), not in a chat, so the owner's reply is handled correctly whatever session it arrives in.
 
-`approve` takes the owner's picks (hook number + language, one pair per ad) with the LLM's translations and creates the
-ads through `Pipeline.submit` (in batches of at most limits.max_batch_items, review pending). More ads than the budget
-affords are made only after the owner confirms. The finished ads then wait for the owner's decision as usual (see the
+`approve` takes the owner's picks (hook number + language, one pair per ad, and the campaign when the app has several
+for that language) with the LLM's translations and creates the ads through `Pipeline.submit` (in batches of at most
+limits.max_batch_items, review pending). The campaign is kept on each ad for the upload. More ads than the budget
+affords (per-language campaigns) or than a test campaign has room for are made only after the owner confirms. The finished ads then wait for the owner's decision as usual (see the
 ad-review skill); nothing is uploaded here.
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Callable
 
+from .accounts import UPLOAD_ASK, Account, AccountsError, Campaign
 from .config import Settings, load_product
 from .jobrunner import ping
 from .jobs import FORMAT_IMAGE, FORMAT_VIDEO, PLAN_APPROVED, PLAN_PENDING, PLAN_REJECTED, JobStore
@@ -44,6 +46,8 @@ class AdPlans:
     pipeline: Pipeline
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     heartbeat: str = ""                         # healthchecks.io URL: pinged when a plan was made, /fail when Meta failed
+    account: Account | None = None              # the app's campaigns: where each ad can go (None: one campaign per language)
+    label: str = ""                             # the app's name in the plan message, when the owner has several apps
 
     # ---------- for the hook writer ----------
     def hook_brief(self) -> dict[str, Any]:
@@ -52,7 +56,7 @@ class AdPlans:
         cfg = self.s.ad_planning
         code = cfg.plan_language
         return {
-            "brief": load_product()["hook_brief"],
+            "brief": load_product(self.s)["hook_brief"],
             "write_in": {"language": code, "name": self.s.languages[code], "script": self.s.language_scripts[code]},
             "hooks_to_write": cfg.daily_hooks,
             "min_native_words": cfg.min_native_words,
@@ -92,6 +96,8 @@ class AdPlans:
         summary = {k: plan[k] for k in ("launch_day", "budget_left_inr", "monthly_budget_inr",
                                         "expected_cost_per_new_ad_inr", "format_reason", "notes")}
         summary["affordable_ads"] = plan["new_ads_total"]
+        summary["rooms"] = plan.get("rooms", [])
+        summary["fixed_budgets"] = plan.get("fixed_budgets", [])
         self.store.create_ad_plan(plan_id, plan["launch_day"], items, summary)
         ping(self.heartbeat, settings=self.s)
         return {"proposed": True, "plan_id": plan_id, "message": self.render(self.store.get_ad_plan(plan_id))}
@@ -133,7 +139,7 @@ class AdPlans:
     def _duplicates(self, items: list[dict], earlier: list[str] = ()) -> list[str]:
         """Exact repeats of another hook in the plan, of an ad already made, of a hook of an `earlier` plan or of a
         sample hook."""
-        used = {h["spoken_text"] for h in load_product()["hook_brief"]["sample_hooks"]}
+        used = {h["spoken_text"] for h in load_product(self.s)["hook_brief"]["sample_hooks"]}
         used |= {h["spoken_text"] for h in self.store.known_hooks(self.s.ad_planning.plan_language)}
         used |= set(earlier)
         errors, seen, n = [], set(), self.s.messages.hook_label_chars
@@ -210,17 +216,17 @@ class AdPlans:
         if errors:
             return {"approved": False, "errors": errors}
         affordable = plan["summary"]["affordable_ads"]
-        if len(picked) > affordable and not over_budget_ok:
+        over = self._over_capacity(picked, plan["summary"])
+        if over and not over_budget_ok:
             return {"approved": False, "needs_confirmation": True, "ads_asked": len(picked), "affordable_ads": affordable,
-                    "message": f"You asked for {len(picked)} ads but the budget affords {affordable} for this launch. "
-                               f"Nothing is made yet. Make all {len(picked)} anyway?"}
+                    "message": f"{' '.join(over)} Nothing is made yet. Make all {len(picked)} anyway?"}
         if not self.store.set_ad_plan_status(plan_id, PLAN_PENDING, PLAN_APPROVED):
             raise AdPlanError(f"Plan {plan_id} was already decided.")
         started, size = 0, self.s.limits.max_batch_items
         for chunk in (picked[k:k + size] for k in range(0, len(picked), size)):
             try:
-                batch_id = self.pipeline.submit([{k: a[k] for k in ("language", "spoken_text", "thumbnail_text", "ad_format")}
-                                                 for a in chunk], review=True)
+                batch_id = self.pipeline.submit([{k: a[k] for k in ("language", "spoken_text", "thumbnail_text", "ad_format",
+                                                                     "target_campaign") if a.get(k)} for a in chunk], review=True)
             except ValidationError as exc:
                 errors += [f"#{a['n']} ({a['language']}): {exc}" for a in chunk]
                 continue
@@ -260,12 +266,61 @@ class AdPlans:
                 ad = {"n": hook["n"], "language": code, "ad_format": hook["ad_format"], "spoken_text": spoken,
                       "thumbnail_text": thumbnail}
                 problems = [] if code == own else self._script_problems(ad, code, label)
+                try:
+                    if self.account:                        # the owner's campaign, or the only one that takes this language
+                        ad["target_campaign"] = self.account.destination(code, a.get("campaign")).key
+                except AccountsError as exc:
+                    problems.append(f"{label}: {exc}")
                 errors += problems
                 if not problems:
                     picked.append(ad)
         if not ads:
             errors.append("No ads asked for: give the hook numbers and their languages.")
         return picked, errors
+
+    def _over_capacity(self, picked: list[dict], summary: dict) -> list[str]:
+        """Sentences for every place the picks exceed what it can take: the budget for ads that get an ad set of their
+        own (per-language campaigns), the room of a test campaign (per language and in all)."""
+        account = self.account
+        shared = {c.key: c for c in account.campaigns if c.shares_adsets} if account else {}
+        own = [a for a in picked if a.get("target_campaign") not in shared]
+        out = []
+        if len(own) > summary["affordable_ads"]:
+            out.append(f"You asked for {len(own)} ads that get an ad set of their own, but the budget affords "
+                       f"{summary['affordable_ads']} for this launch.")
+        for room in summary.get("rooms", []):
+            mine = [a for a in picked if a.get("target_campaign") == room["campaign"]]
+            for code in sorted({a["language"] for a in mine}):
+                limit, asked = room["by_language"].get(code), sum(a["language"] == code for a in mine)
+                if limit is not None and asked > limit:
+                    out.append(f"{room['campaign']} has room for {limit} more {self.s.languages[code]} ads, you asked for {asked}.")
+            if room["total"] is not None and len(mine) > room["total"]:
+                out.append(f"{room['campaign']} has room for {room['total']} more ads in all, you asked for {len(mine)}.")
+        return out
+
+    def _where(self, summary: dict) -> str | None:
+        """The part of the message that says where ads can go and what the fixed budgets are, only when the app has a
+        test or scale campaign (otherwise every ad gets an ad set of its own and there is nothing to choose)."""
+        account = self.account
+        if not account or not any(c.shares_adsets for c in account.open_campaigns()):
+            return None
+        rooms = {r["campaign"]: r for r in summary.get("rooms", [])}
+        takers = [c for c in account.open_campaigns() if c.key not in account.promotion_targets()]
+
+        def line(c: Campaign) -> str:
+            r = rooms.get(c.key) or {"by_language": {}, "total": None}
+            parts = [f"{self.s.languages[code]} {n}" for code, n in r["by_language"].items() if n is not None]
+            return (f"{c.key}: fixed budget, no extra cost; room for " + (", ".join(parts) if parts else "any number")
+                    + (f" (at most {r['total']} in all)" if r["total"] is not None else ""))
+        fixed = ", ".join(f"{f['campaign']} Rs {f['daily_inr']:,.0f}/day" for f in summary.get("fixed_budgets", []))
+        asked = account.upload_to == UPLOAD_ASK
+        own = list(dict.fromkeys(c.template for c in takers if not c.shares_adsets))     # one line for all the language campaigns
+        return lines("Where the ads can go:",
+                     *(f"{template}: a new ad set per ad, paid from the budget above" for template in own),
+                     *(line(c) for c in takers if c.shares_adsets),
+                     *([f"Fixed daily budgets already reserved: {fixed}."] if fixed else []),
+                     f'Say the campaign with your picks, e.g. "1: ta, te → {next(c.key for c in takers if c.shares_adsets)}".' if asked
+                     else f"New ads go to {account.upload_to} unless you name another campaign.")
 
     def _pending(self, plan_id: str) -> dict[str, Any]:
         plan = self.store.get_ad_plan(plan_id)
@@ -292,8 +347,10 @@ class AdPlans:
             f"Rs {summary['expected_cost_per_new_ad_inr']:,.0f} per new ad.",
             *([f"Image or video: {summary['format_reason']}."] if images else []), *summary["notes"])
         languages = ", ".join(f"{c} ({self.s.languages[c]})" for c in self.s.ad_planning.get("languages", self.s.languages))
-        return blocks(headline(PLAN, f"Ad plan for the launch on {day} (ads start {self.s.meta.start_hour_ist}:00 IST)"),
-                      totals, *(self._item(i) for i in items),
+        where = self._where(summary)
+        app = f" of {self.label}" if self.label else ""
+        return blocks(headline(PLAN, f"Ad plan{app} for the launch on {day} (ads start {self.s.meta.start_hour_ist}:00 IST)"),
+                      totals, *([where] if where else []), *(self._item(i) for i in items),
                       lines('Reply once with all your picks, e.g. "1: ta, te; 4: all".', f"Languages: {languages}.",
                             "Also: change #n to <new text>, drop #n, or reject."))
 

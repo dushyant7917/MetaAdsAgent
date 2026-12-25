@@ -28,12 +28,11 @@ def go(d, apply, now=NOW):
 def layout(d):
     """One ad that is in the database (all its files linked) and a set of things no ad points to."""
     add_job(d, "b1-1")
-    old = {"work orphan": make_file(d.path("work_dir", "b9-9", "image.png"), 1000),
-           "adhoc": make_file(d.path("work_dir", "adhoc", "20260101_x.mp4"), 500),
-           "part file": make_file(d.path("ads_dir", "hi", "ad_x.mp4.part"), 300),
-           "manual hook": make_file(d.path("hooks_dir", "ta", "hook_20260101-000000.mp4"), 200),
-           "unlinked sidecar": make_file(d.path("ads_dir", "hi", "ad_gone.json"), 5)}
-    return old
+    return {"work orphan": make_file(d.path("work_dir", "b9-9", "image.png"), 1000),
+            "adhoc": make_file(d.path("work_dir", "adhoc", "20260101_x.mp4"), 500),
+            "part file": make_file(d.path("ads_dir", "hi", "ad_x.mp4.part"), 300),
+            "manual hook": make_file(d.path("hooks_dir", "ta", "hook_20260101-000000.mp4"), 200),
+            "unlinked sidecar": make_file(d.path("ads_dir", "hi", "ad_gone.json"), 5)}
 
 
 def test_only_old_files_no_ad_points_to_are_deleted(pings, disk):

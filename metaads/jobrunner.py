@@ -9,13 +9,16 @@ import argparse
 import fcntl
 import logging
 import os
+from dataclasses import fields
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator, Protocol, TypeVar
+from typing import Callable, Iterator, Mapping, Protocol, TypeVar
 
 import httpx
 
+from .accounts import load_accounts
 from .config import Settings, load_env_file, load_settings
+from .jobs import JobStore
 from .messages import FAIL, blocks, headline
 from .notify import Notifier
 
@@ -27,6 +30,7 @@ class JobResult(Protocol):
 
 
 R = TypeVar("R", bound=JobResult)
+T = TypeVar("T")
 
 
 def ping(url: str, suffix: str = "", settings: Settings | None = None) -> None:
@@ -72,6 +76,46 @@ def single_instance(lock_path: Path) -> Iterator[bool]:
             yield False
             return
         yield True
+
+
+def for_each_account(accounts: Mapping[str, T], run_one: Callable[[T], R]) -> tuple[list[R], list[str]]:
+    """Run `run_one` for every app, one after the other. An app that fails does not stop the others: its failure comes
+    back as a text ("app: message"; no app name when there is only one app). Returns (results, failure texts). When
+    every app failed the run failed: the error of a single app is raised as it is, several are raised together."""
+    results: list[R] = []
+    failures: list[tuple[str, Exception]] = []
+    for key, account in accounts.items():
+        try:
+            results.append(run_one(account))
+        except Exception as e:
+            log.exception("app %s failed", key)
+            failures.append((key, e))
+    if failures and not results:
+        if len(failures) == 1:
+            raise failures[0][1]
+        raise RuntimeError("\n".join(f"{key}: {e}" for key, e in failures))
+    named = len(accounts) > 1
+    return results, [f"{key}: {e}" if named else str(e) for key, e in failures]
+
+
+def combine_results(result_type: type[R], results: list[R], failures: list[str]) -> R:
+    """One result for all apps: every count and list of the per-app results added up, the apps that failed as errors."""
+    out = result_type()
+    out.errors = list(failures)
+    for r in results:
+        for f in fields(r):
+            setattr(out, f.name, getattr(out, f.name) + getattr(r, f.name))
+    return out
+
+
+def run_each(result_type: type[R], apps: Mapping[str, T], run_one: Callable[[T], R]) -> R:
+    """`run_one` for every app (see for_each_account), their results combined into one."""
+    return combine_results(result_type, *for_each_account(apps, run_one))
+
+
+def app_stores(settings: Settings, environ: Mapping[str, str]) -> dict[str, tuple[Settings, JobStore]]:
+    """For the jobs that work on each app's own files and database: app key -> (its settings, its jobs database)."""
+    return {key: (a.settings, JobStore.for_settings(a.settings)) for key, a in load_accounts(settings, environ).items()}
 
 
 def run_job(label: str, heartbeat: str, notifier: Notifier, execute: Callable[[], R], summary: Callable[[R], str],

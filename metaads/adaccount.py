@@ -5,9 +5,11 @@ Shared by the timers (metaads.autopause, metaads.budget), the planner (metaads.p
 from __future__ import annotations
 
 import json
-from typing import Iterator, Mapping
+from datetime import datetime
+from typing import Iterator
 
-from .config import Settings, require_env
+from .accounts import Account, Campaign
+from .config import Settings
 from .meta import GraphClient, attribution_window
 
 PAGE_SIZE = "100"
@@ -37,35 +39,6 @@ def sum_action(actions: list[dict] | None, action_type: str) -> int:
     return round(total)
 
 
-def campaign_env_var(language_name: str) -> str:
-    return f"META_CAMPAIGN_ID_{language_name.upper()}"
-
-
-def campaign_languages(settings: Settings, environ: Mapping[str, str]) -> dict[str, str]:
-    """campaign id -> language name, from META_CAMPAIGN_ID_<LANGUAGE> of every configured language."""
-    out = {}
-    for name in settings.languages.to_dict().values():
-        cid = (environ.get(campaign_env_var(name)) or "").strip()
-        if cid:
-            out[cid] = name
-    return out
-
-
-def managed_account(settings: Settings, environ: Mapping[str, str]) -> tuple[str, dict[str, str]]:
-    """(ad account id without 'act_', campaign id -> language name), or RuntimeError when .env lacks either."""
-    campaigns = campaign_languages(settings, environ)
-    if not campaigns:
-        raise RuntimeError("No META_CAMPAIGN_ID_<LANGUAGE> is set in .env")
-    account_id = (environ.get("META_AD_ACCOUNT_ID") or "").strip().removeprefix("act_")
-    if not account_id:
-        raise RuntimeError("META_AD_ACCOUNT_ID is not set in .env")
-    return account_id, campaigns
-
-
-def make_client(settings: Settings) -> GraphClient:
-    return GraphClient.from_settings(require_env("META_ACCESS_TOKEN"), settings)
-
-
 def get_all(client: GraphClient, path: str, **params: str) -> list[dict]:
     """Every row of a Graph list endpoint: one call, more only when it has more than PAGE_SIZE rows."""
     params = {"limit": PAGE_SIZE, **params}
@@ -89,9 +62,42 @@ def fetch_adsets(client: GraphClient, account_id: str, fields: str, statuses: tu
     return get_all(client, f"act_{account_id}/adsets", fields=fields, filtering=effective_status_filter(statuses))
 
 
+def fetch_ads(client: GraphClient, account_id: str, fields: str, statuses: tuple[str, ...] = ("ACTIVE",)) -> list[dict]:
+    """Account-level ad read for the given effective statuses (the ads, where fetch_adsets reads the ad sets)."""
+    return get_all(client, f"act_{account_id}/ads", fields=fields, filtering=effective_status_filter(statuses))
+
+
+def campaign_daily_budgets(client: GraphClient, campaigns: list[Campaign]) -> dict[str, int]:
+    """Campaign id -> daily budget in paise of the campaigns that have one (one read; none without campaigns)."""
+    if not campaigns:
+        return {}
+    info = client.get("", ids=",".join(c.id for c in campaigns), fields="daily_budget")
+    return {c.id: int(info[c.id]["daily_budget"]) for c in campaigns
+            if str((info.get(c.id) or {}).get("daily_budget") or "").isdigit()}
+
+
 def first_insight(row: dict) -> dict:
     """The single nested `insights` row of an ad set (empty when it has no delivery yet)."""
     return ((row.get("insights") or {}).get("data") or [{}])[0]
+
+
+def campaign_rows(account: Account, rows: list[dict], campaigns: list[Campaign],
+                  adset_field: str) -> Iterator[tuple[str, Campaign, dict, dict]]:
+    """(language name, campaign, row, its insight) for the ad sets or ads that are in one of `campaigns`; rows of other
+    campaigns are skipped. `adset_field` is where a row has its ad set's id: "id" for an ad set, "adset_id" for an ad."""
+    by_id = {c.id: c for c in campaigns}
+    for row in rows:
+        campaign = by_id.get(str(row.get("campaign_id")))
+        if campaign is not None:
+            yield account.language_name(campaign, str(row.get(adset_field))), campaign, row, first_insight(row)
+
+
+def age_hours(row: dict, now: float) -> float | None:
+    """Hours since the row's `created_time` (Graph writes it like 2026-12-18T10:20:30+0530); None when it has none."""
+    created = row.get("created_time")
+    if not created:
+        return None
+    return (now - datetime.strptime(created, "%Y-%m-%dT%H:%M:%S%z").timestamp()) / 3600
 
 
 def managed_rows(rows: list[dict], campaigns: dict[str, str]) -> Iterator[tuple[str, dict, dict]]:

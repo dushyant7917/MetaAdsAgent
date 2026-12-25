@@ -5,6 +5,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+config/accounts.yaml
 *.egg-info/
 .pytest_cache/
 .ruff_cache/

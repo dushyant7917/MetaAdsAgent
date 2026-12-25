@@ -3,6 +3,8 @@ that register them, so the two cannot drift apart.
 
   python -m metaads.schedule autopause-hours   -> 2          (systemd: OnCalendar=*-*-* 00/<hours>:00:00)
   python -m metaads.schedule budget-hour       -> 5          (systemd: OnCalendar=*-*-* 05:00:00 Asia/Kolkata)
+  python -m metaads.schedule promotion-hour    -> 4          (the same, for metaads.promotion)
+  python -m metaads.schedule publish-hour      -> 5          (the same, for metaads.publish)
   python -m metaads.schedule orphan-data-hour  -> 3          (the same, for metaads.orphan_data)
   python -m metaads.schedule old-data-hour     -> 4          (the same, for metaads.old_data)
   python -m metaads.schedule plan-cron         -> 30 6 * * * (Hermes cron, whose clock is UTC)
@@ -48,6 +50,8 @@ def main(argv: list[str]) -> int:
     s = load_settings()
     answers = {"autopause-hours": lambda: int(autopause_every(s).total_seconds() // 3600),
                "budget-hour": lambda: budget_increase_hour(s), "plan-cron": lambda: plan_cron_utc(s),
+               "promotion-hour": lambda: daily_hour_ist(s, "promotion_hour_ist"),
+               "publish-hour": lambda: daily_hour_ist(s, "publish_hour_ist"),
                "orphan-data-hour": lambda: daily_hour_ist(s, "orphan_data_cleanup_hour_ist"),
                "old-data-hour": lambda: daily_hour_ist(s, "old_data_cleanup_hour_ist")}
     if len(argv) != 1 or argv[0] not in answers:

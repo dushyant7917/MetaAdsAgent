@@ -8,13 +8,11 @@ from pathlib import Path
 import pytest
 
 from metaads import notify, schedule, skilltext, videogen
-from metaads.adplan import AdPlans
 from metaads.config import Settings, load_settings
 from metaads.jobs import JobStore
 from metaads.adaccount import attribution_windows_param, insights_field, sum_action
 from metaads.meta import GraphClient, build_adset_fields, default_start_time
 from metaads.planning import launch_day
-from metaads.ratelimit import RateLimiter
 from test_adplan import campaign, make, pick, plan_of, two
 from metaads.pipeline import Pipeline
 from test_pipeline import Fakes, Recorder, env  # noqa: F401  (env is a fixture)
@@ -75,7 +73,9 @@ def test_new_ad_sets_are_attributed_with_the_click_window_from_the_settings():
 
 def test_new_ad_sets_get_the_cost_per_result_goal_from_the_settings():
     bid = lambda s: build_adset_fields(s.meta, "n", "c", "2026-11-02T06:00:00+05:30", {}, "app", "url", cost_cap=True)
-    assert (bid(BASE)["bid_strategy"], bid(BASE)["bid_amount"]) == ("COST_CAP", "10000")            # Rs 100
+    with_goal = bid(changed(meta={"cost_per_result_goal": 10000}))                                  # Rs 100
+    assert (with_goal["bid_strategy"], with_goal["bid_amount"]) == ("COST_CAP", "10000")
+    assert BASE.meta.cost_per_result_goal is None                                  # an app's target CPR is set in accounts.yaml
     assert bid(changed(meta={"cost_per_result_goal": 12000}))["bid_amount"] == "12000"
 
 
@@ -85,7 +85,7 @@ def test_ad_sets_have_no_target_cost_per_result_unless_asked_for():
 
 
 def test_results_are_read_in_the_same_click_window():
-    assert 'insights.date_preset(maximum).action_attribution_windows(["7d_click"]){spend,conversions}' == insights_field(BASE, "spend,conversions")
+    assert insights_field(BASE, "spend,conversions") == 'insights.date_preset(maximum).action_attribution_windows(["7d_click"]){spend,conversions}'
     assert attribution_windows_param(BASE) == '["7d_click"]'
     one_day = changed(meta={"attribution_click_days": 1})
     assert '["1d_click"]' in insights_field(one_day, "conversions") and attribution_windows_param(one_day) == '["1d_click"]'

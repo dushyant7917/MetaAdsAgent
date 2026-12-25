@@ -5,7 +5,8 @@ file). They go when
   1. the ad was uploaded to Meta `old_data.uploaded_keep_days` ago, or its upload failed that long ago, or
   2. you dropped or redid it `old_data.discarded_keep_days` ago, or it failed (never finished) that long ago.
 They stay while the ad is being made, awaits your approve/drop/redo, is being uploaded, or has a redo plan waiting for
-your answer (for `discarded_keep_days` at most). Ads that are approved but not uploaded yet stay too.
+your answer (for `discarded_keep_days` at most). Ads that are approved but not uploaded yet stay too (also those waiting
+for the daily publish job, metaads.publish).
 Nothing is stored twice (see metaads.hookfiles): the hook files (image, clip, words, poster plan, hook video) live in the
 work folder of the ad that made them and a redo only points to them, so a work folder holds hook data and nothing else.
 The one exception to the rules above: a work folder stays while any ad that is still wanted reuses hook files from it,
@@ -25,7 +26,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from . import hookfiles, jobrunner
 from .config import Settings
@@ -133,13 +134,21 @@ class OldDataCleaner:
         return out
 
 
-def run_job(settings: Settings, notifier: Notifier, store: JobStore, apply: bool, heartbeat: str,
-            clock: Callable[[], float] = time.time) -> int:
+def run_apps_job(apps: Mapping[str, tuple[Settings, JobStore]], notifier: Notifier, apply: bool, heartbeat: str,
+                 clock: Callable[[], float] = time.time) -> int:
+    """The cleanup of every app (key -> its settings and database): one report, one heartbeat."""
+    settings = next(iter(apps.values()))[0]
     return jobrunner.run_job(
-        LABEL, heartbeat, notifier, lambda: OldDataCleaner(settings, store, clock).run(apply),
+        LABEL, heartbeat, notifier,
+        lambda: jobrunner.run_each(RunResult, apps, lambda app: OldDataCleaner(app[0], app[1], clock).run(apply)),
         summary=lambda r: f"checked {r.checked} ads, due {len(r.due)}, deleted {len(r.deleted)}, "
                           f"hook work folders kept {r.kept_hook_folders}, errors {len(r.errors)}",
         report=lambda r: report_text(LABEL, r.deleted if apply else r.due, r.errors, apply, settings))
+
+
+def run_job(settings: Settings, notifier: Notifier, store: JobStore, apply: bool, heartbeat: str,
+            clock: Callable[[], float] = time.time) -> int:
+    return run_apps_job({"app": (settings, store)}, notifier, apply, heartbeat, clock)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -147,8 +156,8 @@ def main(argv: list[str] | None = None) -> int:
         argv, label="old data", description="Delete the files of ads that were uploaded, dropped or failed long enough ago.",
         apply_help="really delete (default: dry run, only report)", lock_name="old_data.lock",
         heartbeat_env="HEALTHCHECK_URL_OLD_DATA_CLEANUP",
-        run=lambda settings, apply, heartbeat: run_job(settings, TelegramNotifier.from_env(), JobStore(settings.paths.db),
-                                                       apply, heartbeat))
+        run=lambda settings, apply, heartbeat: run_apps_job(jobrunner.app_stores(settings, os.environ),
+                                                            TelegramNotifier.from_env(), apply, heartbeat))
 
 
 if __name__ == "__main__":

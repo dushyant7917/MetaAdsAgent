@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import hookfiles, media
-from .adaccount import campaign_env_var
-from .config import Settings, _resolve_path
-from .jobs import FORMAT_IMAGE, HOOK_REUSE_ERROR, REVIEW_APPROVED, JobStore
+from .accounts import Account, AccountsError, Campaign, get_account
+from .config import Settings, resolve_path
+from .jobs import FORMAT_IMAGE, HOOK_REUSE_ERROR, REVIEW_APPROVED, UPLOAD_SCHEDULED, JobStore
 from .locks import CPU_LOCK
 from .meta import (GraphClient, GraphError, ad_name, ad_op, ad_set_name, adset_op, build_adset_fields,
                    build_creative, build_image_creative, build_targeting, default_start_time, parse_start_time,
@@ -31,7 +31,7 @@ from .pipeline import ValidationError
 
 log = logging.getLogger("metaads.uploader")
 
-REQUIRED_ENV = ("META_ACCESS_TOKEN", "META_AD_ACCOUNT_ID", "META_PAGE_ID", "META_APP_ID", "META_STORE_URL")
+REQUIRED_ENV = ("ACCESS_TOKEN", "AD_ACCOUNT_ID", "PAGE_ID", "APP_ID", "STORE_URL")        # after the app's env_prefix
 
 
 @dataclass
@@ -42,38 +42,71 @@ class MetaEnv:
     app_id: str
     store_url: str
     ig_user_id: str
-    campaigns: dict[str, str]          # language code -> campaign id
+    targets: dict[str, Campaign]       # job id -> the campaign its ad goes to
+    settings: Settings                 # settings.yaml with this app's overrides (meta.cost_per_result_goal, ...)
 
 
 class MetaUploader:
     def __init__(self, settings: Settings, store: JobStore, notifier: Notifier | None = None,
                  client_factory: Callable[[str], GraphClient] | None = None,
                  sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc), account: Account | None = None,
+                 account_loader: Callable[[], Account] | None = None):
+        """`account` or `account_loader` (called on every upload, so accounts.yaml edits apply at once) says which app
+        this uploads for; neither: the only app."""
         self.s = settings
+        self._account, self._account_loader = account, account_loader
         self.store = store
         self.notifier = notifier or NullNotifier()
-        self.client_factory = client_factory or (lambda token: GraphClient.from_settings(token, settings, upload=True))
+        self.client_factory = client_factory or (lambda token: GraphClient.from_settings(token, self.s, upload=True))
         self.sleep = sleep
         self.clock = clock
         self._active: set[str] = set()
         self._lock = threading.Lock()
 
+    def apply_settings(self, settings: Settings, store: JobStore) -> None:
+        """Use these settings (and the pipeline's store) from now on; see Pipeline.apply_settings."""
+        self.s, self.store = settings, store
+
     # ---------- validation ----------
-    def load_env(self, languages: set[str]) -> MetaEnv:
-        missing = [k for k in REQUIRED_ENV if not os.environ.get(k, "").strip()]
-        campaigns = {}
-        for code in sorted(languages):
-            var = campaign_env_var(self.s.languages[code])
-            if os.environ.get(var, "").strip():
-                campaigns[code] = os.environ[var].strip()
-            else:
-                missing.append(var)
+    @property
+    def account(self) -> Account:
+        """The app ads are uploaded for: the one given, else the only one (read on every call: accounts.yaml may change)."""
+        if self._account:
+            return self._account
+        try:
+            return self._account_loader() if self._account_loader else get_account(self.s, os.environ)
+        except AccountsError as exc:
+            raise ValidationError(str(exc)) from None
+
+    def load_env(self, jobs: list[dict], campaign: str | None = None) -> MetaEnv:
+        """The app's .env values and, per job, the campaign it goes to: `campaign` (the key or template the owner named
+        for this request), else the one chosen for the job, else the app's rule (Account.destination)."""
+        account = self.account
+        missing = account.missing_env(REQUIRED_ENV)
+        targets, errors = {}, []
+        for j in jobs:
+            try:
+                targets[j["id"]] = account.destination(j["language"], campaign or j.get("target_campaign"))
+            except AccountsError as exc:
+                errors.append(f"{j['id']}: {exc}")
         if missing:
-            raise ValidationError("Missing in .env: " + ", ".join(missing))
-        g = lambda k: os.environ[k].strip()
-        return MetaEnv(g("META_ACCESS_TOKEN"), g("META_AD_ACCOUNT_ID").removeprefix("act_"), g("META_PAGE_ID"),
-                       g("META_APP_ID"), g("META_STORE_URL"), os.environ.get("META_IG_USER_ID", "").strip(), campaigns)
+            errors.insert(0, "Missing in .env: " + ", ".join(missing))
+        if errors:
+            raise ValidationError("; ".join(dict.fromkeys(errors)))
+        return MetaEnv(account.env("ACCESS_TOKEN"), account.ad_account_id, account.env("PAGE_ID"), account.env("APP_ID"),
+                       account.env("STORE_URL"), account.env("IG_USER_ID"), targets, account.settings)
+
+    def _check_cost_cap(self, env: MetaEnv, cost_cap: bool) -> None:
+        if not cost_cap:
+            return
+        if not env.settings.meta.cost_per_result_goal:
+            raise ValidationError("This app has no target cost per result (meta.cost_per_result_goal), so an upload "
+                                  "with the target CPR is not possible; upload without it")
+        shared = sorted({c.key for c in env.targets.values() if c.shares_adsets})
+        if shared:
+            raise ValidationError(f"The target CPR is set on the ad set, and {', '.join(shared)} ads go into ad sets that "
+                                  f"already exist; upload without it")
 
     def select(self, job_ids: list[str] | None, batch_id: str | None) -> tuple[list[dict], list[dict], list[str]]:
         """-> (jobs to upload, already on Meta, skipped because unfinished). Raises ValidationError, all or nothing."""
@@ -136,7 +169,11 @@ class MetaUploader:
     # ---------- entry point ----------
     def submit(self, job_ids: list[str] | None = None, batch_id: str | None = None, chat_id: str | None = None,
                dry_run: bool = False, background: bool = True, start_time: str | None = None,
-               cost_cap: bool = False) -> dict[str, Any]:
+               cost_cap: bool = False, campaign: str | None = None, publish_now: bool = False) -> dict[str, Any]:
+        """Start uploading. An ad for a campaign whose ad sets exist already (a test or scale campaign) is not put on Meta
+        now but kept for the publish job (metaads.publish) at settings.schedules.publish_hour_ist, so that it starts
+        running early in the morning like the ad sets that are made new; `publish_now` uploads it at once (the publish job
+        does that)."""
         if start_time:
             try:
                 start_time = parse_start_time(start_time)
@@ -147,15 +184,27 @@ class MetaUploader:
         extra = {"already_on_meta": already, "skipped_unfinished": skipped}
         if not todo:
             return {"started": False, "error": "Everything requested is already on Meta", **extra}
-        env = self.load_env({j["language"] for j in todo})
+        env = self.load_env(todo, campaign)
+        self._check_cost_cap(env, cost_cap)
+        held = [] if publish_now else [j for j in todo if env.targets[j["id"]].shares_adsets]
+        if held:
+            extra["scheduled"] = [j["id"] for j in held]
+            extra["publish_at"] = default_start_time(self.clock(), self.s.schedules.publish_hour_ist)
         if dry_run:
             return {"started": False, "dry_run": True, "ads": self._dry_run(todo, env, start_time, cost_cap), **extra}
         upload_id = "u" + uuid.uuid4().hex[:8]
+        for j in held:
+            self.store.upsert_meta_upload(j["id"], upload_id=upload_id, status=UPLOAD_SCHEDULED, stage=UPLOAD_SCHEDULED, error=None)
+        todo = [j for j in todo if j not in held]
         with self._lock:
             self._active.update(j["id"] for j in todo)
         for j in todo:
             self.store.upsert_meta_upload(j["id"], upload_id=upload_id, status="queued", stage="queued", error=None)
-        self.store.set_review([j["id"] for j in todo], REVIEW_APPROVED)      # asking for the upload is the approval
+        for j in [*held, *todo]:
+            self.store.set_target_campaign(j["id"], env.targets[j["id"]].key)
+        self.store.set_review([j["id"] for j in [*held, *todo]], REVIEW_APPROVED)      # asking for the upload is the approval
+        if not todo:
+            return {"started": False, "upload_id": upload_id, "ads": 0, **extra}
         args = (upload_id, todo, env, chat_id, start_time, cost_cap)
         if background:
             threading.Thread(target=self._run, args=args, daemon=True, name=f"metaads-meta-{upload_id}").start()
@@ -177,8 +226,11 @@ class MetaUploader:
     # ---------- payloads ----------
     def _group(self, job: dict, i: int, env: MetaEnv, day: str, start: str, region_keys: list[str],
                video_id: str | None, image_hash: str, adset_id: str | None, cost_cap: bool) -> list[dict[str, Any]]:
-        cfg, acct = self.s.meta, env.ad_account_id
+        cfg, acct = env.settings.meta, env.ad_account_id
         lang = self.s.languages[job["language"]]
+        target = env.targets[job["id"]]
+        if target.shares_adsets:                      # the ad set of this language already exists in the campaign
+            adset_id = target.adsets[job["language"]]
         if job["ad_format"] == FORMAT_IMAGE:
             creative = build_image_creative(cfg, ad_name(lang, FORMAT_IMAGE, job["spoken_text"], job["id"], cfg.ad_name_preview_chars), env.page_id,
                                             env.ig_user_id, image_hash, job["spoken_text"], env.store_url)
@@ -187,7 +239,7 @@ class MetaUploader:
                                       env.ig_user_id, video_id, image_hash, job["spoken_text"], env.store_url)
         group = []
         if not adset_id:
-            fields = build_adset_fields(cfg, ad_set_name(lang, day, job["id"]), env.campaigns[job["language"]], start,
+            fields = build_adset_fields(cfg, ad_set_name(lang, day, job["id"]), target.id, start,
                                         build_targeting(cfg, region_keys), env.app_id, env.store_url, cost_cap)
             group.append(adset_op(f"adset_{i}", acct, fields))
         group.append(ad_op(f"ad_{i}", acct, creative["name"], creative, adset_id, f"adset_{i}"))
@@ -199,8 +251,8 @@ class MetaUploader:
         out = []
         for i, job in enumerate(jobs):
             states = self.s.meta.language_states.get(job["language"]) or []
-            keys = resolve_region_keys(None, _resolve_path(self.s.meta.regions_cache), self.s.meta.country, states)
-            keys = [k or f"<region key of {st}>" for k, st in zip(keys, states)]
+            keys = resolve_region_keys(None, resolve_path(self.s.meta.regions_cache), self.s.meta.country, states)
+            keys = [k or f"<region key of {st}>" for k, st in zip(keys, states, strict=True)]
             ops = self._group(job, i, env, day, start, keys, "<video_id>", "<image_hash>", None, cost_cap)
             out.append({"job_id": job["id"], "ad_format": job["ad_format"], "file": job["ad_path"], "ops": ops})
         return out
@@ -241,15 +293,15 @@ class MetaUploader:
         for j in jobs:
             self.store.upsert_meta_upload(j["id"], status="running")
 
-        # 1. region keys: cached forever, so normally no call
+        # 1. region keys: cached forever, so normally no call; an ad that goes into an existing ad set needs none
         regions: dict[str, list[str]] = {}
-        for lang in {j["language"] for j in jobs}:
+        for lang in {j["language"] for j in jobs if not env.targets[j["id"]].shares_adsets}:
             try:
-                regions[lang] = resolve_region_keys(client, _resolve_path(cfg.regions_cache), cfg.country,
+                regions[lang] = resolve_region_keys(client, resolve_path(cfg.regions_cache), cfg.country,
                                                     cfg.language_states.get(lang) or [])
             except GraphError as exc:
                 for j in jobs:
-                    if j["language"] == lang:
+                    if j["language"] == lang and not env.targets[j["id"]].shares_adsets:
                         self._fail(failed, j["id"], "targeting", exc)
 
         # 2. videos: one call each, in parallel
@@ -321,7 +373,7 @@ class MetaUploader:
         groups = []
         for i, j in enumerate(ready):
             st = state[j["id"]]
-            groups.append(self._group(j, i, env, day, start, regions[j["language"]], st.get("video_id"),
+            groups.append(self._group(j, i, env, day, start, regions.get(j["language"], []), st.get("video_id"),
                                       st["image_hash"], st.get("adset_id"), cost_cap))
             save(j["id"], stage="publish")
         try:
@@ -332,6 +384,7 @@ class MetaUploader:
             return
         for i, j in enumerate(ready):
             adset, ad = results.get(f"adset_{i}"), results[f"ad_{i}"]
+            target = env.targets[j["id"]]
             if adset and adset.ok:
                 save(j["id"], adset_id=adset.id)
             if adset and not adset.ok:
@@ -340,7 +393,8 @@ class MetaUploader:
                 made = f" (ad set {state[j['id']]['adset_id']} was created)" if state[j["id"]].get("adset_id") else ""
                 self._fail(failed, j["id"], "ad", f"{ad.error}{made}")
             else:
-                save(j["id"], ad_id=ad.id, status="done", stage="done", error=None)
+                shared = {"adset_id": target.adsets[j["language"]]} if target.shares_adsets else {}
+                save(j["id"], ad_id=ad.id, campaign_id=target.id, status="done", stage="done", error=None, **shared)
 
     def _thumbnail(self, job: dict) -> Path:
         if job["ad_format"] == FORMAT_IMAGE:
@@ -357,7 +411,7 @@ class MetaUploader:
         rows = [self.store.get_meta_upload(j["id"]) or {} for j in jobs]
         ok = [r for r in rows if r.get("status") == "done"]
         items = []
-        for j, r in zip(jobs, rows):
+        for j, r in zip(jobs, rows, strict=True):
             who = f"{self.s.languages[j['language']]} · {j['id']}"
             if r.get("status") == "done":
                 items.append(entry(who, f"Ad set {r['adset_id']}", f"Ad {r['ad_id']}"))

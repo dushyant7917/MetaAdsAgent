@@ -20,7 +20,6 @@ from .config import Settings
 
 STAGES = ["image", "video", "transcribe", "plan", "render_hook", "merge"]
 HOOK_STAGES = STAGES[:-1]
-MERGE_STAGE = STAGES[-1]
 HOOK_FILES = {"image": "image.png", "video": "video.mp4", "transcribe": "words.json", "plan": "plan.json",
               "render_hook": "hook.mp4"}
 MERGED_FILE = "ad.mp4"                      # the merge output while it waits to be moved to ads_dir (never kept)

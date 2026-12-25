@@ -112,13 +112,25 @@ class Pipeline:
     def __init__(self, settings: Settings | None = None, store: JobStore | None = None,
                  services: Services | None = None, notifier: Notifier | None = None):
         self.s = settings or load_settings()
-        self.store = store or JobStore(self.s.paths.db)
+        self.store = store or JobStore.for_settings(self.s)
         self.services = services or default_services(self.s)
+        self._default_services = services is None      # built from the settings, so rebuilt when they change
         self.notifier = notifier or NullNotifier()
         self.owner = f"{os.getpid()}@{_boot_id()}:{uuid.uuid4().hex[:6]}"   # who runs the jobs this instance starts
         self._active: set[str] = set()                 # jobs with a live thread in this process
         self._active_lock = threading.Lock()
         self._stuck_reported: set[tuple[str, float]] = set()
+
+    def apply_settings(self, settings: Settings) -> None:
+        """Use `settings` from now on (jobs already running finish with what they were started with). The server calls
+        this when settings.yaml or the app's `overrides` changed, so config edits need no restart."""
+        if settings.to_dict() == self.s.to_dict():
+            return
+        if (settings.paths.db, settings.paths.get("shared_db")) != (self.s.paths.db, self.s.paths.get("shared_db")):
+            self.store = JobStore.for_settings(settings)
+        self.s = settings
+        if self._default_services:
+            self.services = default_services(settings)
 
     # ---------- validation ----------
     def _find_body(self, language: str, wanted: str | None) -> Path:
@@ -178,7 +190,8 @@ class Pipeline:
         errors, clean = [], []
         for n, it in enumerate(items, 1):
             try:
-                clean.append(self.validate_item(it))
+                clean.append({**self.validate_item(it),
+                              **({"target_campaign": it["target_campaign"]} if it.get("target_campaign") else {})})
             except ValidationError as exc:
                 errors.append(f"Ad {n}: {exc}")
         if errors:
@@ -191,7 +204,7 @@ class Pipeline:
                     [{"language": clean[i]["language"], "spoken_text": clean[i]["spoken_text"]} for i in pending])
             except DurationEstimateError as exc:
                 raise ValidationError(str(exc)) from exc
-            for i, pick in zip(pending, picks):                  # a text longer than the longest clip gets that clip
+            for i, pick in zip(pending, picks, strict=True):                  # a text longer than the longest clip gets that clip
                 clean[i]["duration"] = pick["clip_seconds"]
                 clean[i]["estimate"] = json.dumps(pick)
         used, videos = self.store.videos_made_today(), sum(it["ad_format"] == FORMAT_VIDEO for it in clean)
@@ -204,12 +217,6 @@ class Pipeline:
         batch_id, job_ids = self.store.create_batch(clean, chat_id, self.owner)
         self._start(batch_id, job_ids, background)
         return batch_id
-
-    def resume(self, batch_id: str, background: bool = True) -> list[str]:
-        todo = [j["id"] for j in self.store.batch_jobs(batch_id) if j["status"] != "done"]
-        if todo:
-            self._start(batch_id, todo, background)
-        return todo
 
     def _start(self, batch_id: str, job_ids: list[str], background: bool) -> None:
         if background:

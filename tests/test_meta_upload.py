@@ -6,6 +6,7 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
+from metaads.accounts import ACCOUNTS_FILE_ENV
 from metaads.config import Settings, load_settings
 from metaads.jobs import JobStore
 from metaads.meta import (GraphClient, ad_name, ad_op, build_targeting, default_start_time, parse_start_time, resolve_region_keys)
@@ -191,8 +192,11 @@ def test_dry_run_sends_nothing(env):
     assert store.get_meta_upload(jobs[0]) is None
 
 
-def test_the_target_cpr_is_only_set_when_asked_for(env):
+def test_the_target_cpr_is_only_set_when_asked_for(env, tmp_path, monkeypatch):
     up, store, fake, jobs, batch_id, _ = env
+    accounts = tmp_path / "accounts.yaml"                                  # the app's target CPR (Rs 100) lives here, not in settings.yaml
+    accounts.write_text("accounts:\n  app:\n    overrides: {meta: {cost_per_result_goal: 10000}}\n")
+    monkeypatch.setenv(ACCOUNTS_FILE_ENV, str(accounts))
     adset = lambda **kw: up.submit(job_ids=[jobs[0]], dry_run=True, **kw)["ads"][0]["ops"][0]["body"]
     assert "bid_amount" not in adset() and "LOWEST_COST_WITHOUT_CAP" in adset()                # the default
     assert "bid_amount=10000" in adset(cost_cap=True) and "COST_CAP" in adset(cost_cap=True)

@@ -33,7 +33,7 @@ def job(**kw):
 
 
 CFG = Settings({"uploaded_keep_days": 2, "discarded_keep_days": 2})
-UPLOADED = dict(upload_status="done", ad_id="a1")
+UPLOADED = {"upload_status": "done", "ad_id": "a1"}
 
 
 @pytest.mark.parametrize("row,pending,due", [

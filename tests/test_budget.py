@@ -13,6 +13,7 @@ from metaads.rules import decide, new_budget
 
 S = load_settings()
 RULES = S.budget_increase
+FIRST = RULES.min_results_first_increase
 ENV = {"META_AD_ACCOUNT_ID": "act_111", "META_CAMPAIGN_ID_HINDI": "c-hi", "META_CAMPAIGN_ID_TAMIL": "c-ta"}
 NOW = 1_800_000_000.0
 HOUR = 3600
@@ -25,7 +26,7 @@ def ago(hours):
 @pytest.mark.parametrize("results,last,due", [
     (0, ago(70), True), (0, ago(69.9), False),                 # raised before: only the 70 hours count, not results
     (500, ago(69.9), False), (500, ago(200), True),
-    (50, None, True), (49, None, False), (0, None, False),     # never raised: 50 results
+    (FIRST, None, True), (FIRST - 1, None, False), (0, None, False),  # never raised: results count
 ])
 def test_when_a_budget_is_due(results, last, due):
     assert (decide(results, last, NOW, RULES) is not None) is due
@@ -97,15 +98,15 @@ def store(tmp_path):
 
 def go(fake, store, apply, env=ENV, now=NOW):
     notes = Notes()
-    client = lambda: GraphClient.from_settings("tok", load_settings(), transport=httpx.MockTransport(fake), sleep=lambda x: None, backoff=0)
-    return run_job(S, client, notes, env, store, apply, "https://hc-ping.com/x", clock=lambda: now), notes
+    client = lambda account: GraphClient.from_settings("tok", load_settings(), transport=httpx.MockTransport(fake), sleep=lambda x: None, backoff=0)
+    return run_job(S, client, notes, env, lambda account: store, apply, "https://hc-ping.com/x", clock=lambda: now), notes
 
 
 def test_one_read_and_one_batch_raise_only_the_due_ones(pings, store):
     store.record_budget_increase("3", 50000, 60000, ago(80))       # raised 80 h ago: due again
     store.record_budget_increase("4", 50000, 60000, ago(10))       # raised 10 h ago: not due
-    fake = FakeMeta([[row("1", "c-hi", 50000, 50),                 # never raised, 50 results: due
-                      row("2", "c-hi", 50000, 49),                 # never raised, 49 results: not yet
+    fake = FakeMeta([[row("1", "c-hi", 50000, FIRST),              # never raised, enough results: due
+                      row("2", "c-hi", 50000, FIRST - 1),          # never raised, one result short: not yet
                       row("3", "c-ta", 60000, 0),                  # due by time alone
                       row("4", "c-ta", 60000, 99),
                       row("5", "c-other", 50000, 99),              # a campaign not in .env: ignored
@@ -122,7 +123,7 @@ def test_one_read_and_one_batch_raise_only_the_due_ones(pings, store):
     assert pings == ["/start", ""]
     text = notes.texts[0]
     assert text.startswith("📈 Budget increase: 2 ad sets raised\n\n1. Hindi · as 1\n   Daily budget: Rs 500.00 → Rs 600.00\n"
-                           "   Why: 50 results and never raised before")
+                           f"   Why: {FIRST} results and never raised before")
     assert "\n\n2. " in text and "hours since its last raise" in text and "as 2" not in text.split("\n\n2. ")[0]
     last = store.last_budget_increases()
     assert last["1"] == NOW and last["3"] == NOW and last["4"] == ago(10) and "2" not in last
@@ -191,3 +192,37 @@ def test_no_campaign_ids_fails_instead_of_silently_doing_nothing(pings, store):
     fake = FakeMeta([[]])
     code, notes = go(fake, store, apply=True, env={"META_AD_ACCOUNT_ID": "111"})
     assert code == 1 and fake.reads == [] and "META_CAMPAIGN_ID" in notes.texts[0] and pings == ["/start", "/fail"]
+
+
+# ---------- strategies: only campaigns that allow raises ----------
+from metaads.accounts import ACCOUNTS_FILE_ENV
+
+
+def with_campaigns(tmp_path, campaigns):
+    path = tmp_path / "accounts.yaml"
+    path.write_text(f"accounts:\n  app:\n    campaigns:\n{campaigns}\n")
+    return {**ENV, ACCOUNTS_FILE_ENV: str(path)}
+
+
+FIXED = """      - {key: fixed, template: test_abo, id: t1, adsets: {hi: t-hi}}
+      - {key: scale, template: scale_cbo, id: s1, adsets: {hi: s-hi}}
+      - {key: raised, template: test_abo, id: t2, raise_budget: true, adsets: {hi: r-hi}}"""
+
+
+def test_ad_sets_of_campaigns_with_a_fixed_budget_are_never_raised(pings, store, tmp_path):
+    fake = FakeMeta([[row("1", "c-hi", 50000, 50),                 # a per-language campaign: raised
+                      row("2", "t1", 50000, 99),                   # a test ABO campaign with a fixed budget: left alone
+                      row("3", "s1", None, 99),                    # a CBO scale campaign: left alone
+                      row("4", "t2", 50000, 99)]])                 # a campaign that allows it explicitly: raised
+    code, notes = go(fake, store, apply=True, env=with_campaigns(tmp_path, FIXED))
+    assert code == 0 and len(fake.reads) == 1
+    assert [(op["relative_url"], op["body"]) for op in fake.batches[0]] == [("1", "daily_budget=60000"), ("4", "daily_budget=60000")]
+
+
+def test_an_app_without_a_campaign_that_allows_raises_reads_nothing_and_succeeds(pings, store, tmp_path):
+    env = {"META_AD_ACCOUNT_ID": "111", ACCOUNTS_FILE_ENV: with_campaigns(tmp_path, FIXED)[ACCOUNTS_FILE_ENV]}
+    path = tmp_path / "accounts.yaml"
+    path.write_text("accounts:\n  app:\n    campaigns:\n" + FIXED.split("\n      - {key: raised")[0] + "\n")
+    fake = FakeMeta([[row("2", "t1", 50000, 99)]])
+    code, notes = go(fake, store, apply=True, env=env)
+    assert code == 0 and fake.reads == [] and fake.batches == [] and notes.texts == []

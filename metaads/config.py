@@ -1,6 +1,7 @@
 """Settings loader. YAML in config/settings.yaml, path values expanded, optional env override."""
 from __future__ import annotations
 
+import copy
 import os
 import re
 from functools import lru_cache
@@ -47,23 +48,63 @@ class Settings:
         return self._data
 
 
-def _resolve_path(value: str) -> str:
+def resolve_path(value: str) -> str:
     path = Path(os.path.expanduser(value))
     return str(path if path.is_absolute() else PROJECT_ROOT / path)
 
 
-@lru_cache(maxsize=1)
-def load_settings(path: str | None = None) -> Settings:
-    cfg_path = Path(path or os.environ.get("METAADS_SETTINGS") or PROJECT_ROOT / "config" / "settings.yaml")
-    data = yaml.safe_load(cfg_path.read_text())
-    data["paths"] = {k: _resolve_path(v) for k, v in data["paths"].items()}
+def resolve_paths(paths: dict[str, Any]) -> dict[str, Any]:
+    """Every path of a `paths` block made absolute; an empty one (null) stays empty."""
+    return {k: resolve_path(v) if v else v for k, v in paths.items()}
+
+
+def deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    """`base` with `overrides` laid over it: nested mappings are merged key by key, any other value is replaced.
+    Neither argument is changed."""
+    out = copy.deepcopy(base)
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def with_overrides(settings: Settings, overrides: dict[str, Any]) -> Settings:
+    """The settings of one app: `settings` with the app's own values laid over it (paths are resolved like the base's)."""
+    data = deep_merge(settings.to_dict(), overrides)
+    if "paths" in overrides:
+        data["paths"] = {**settings.paths.to_dict(), **resolve_paths(overrides["paths"])}
     return Settings(data)
 
 
-@lru_cache(maxsize=1)
-def load_product() -> dict[str, Any]:
-    """config/product.yaml: what the poster demo shows (poster planner) and the brief for writing hooks."""
-    return yaml.safe_load((PROJECT_ROOT / "config" / "product.yaml").read_text())
+def load_settings(path: str | None = None) -> Settings:
+    """settings.yaml. Read again whenever the file has changed, so a long-running server needs no restart after an edit."""
+    cfg_path = Path(path or os.environ.get("METAADS_SETTINGS") or PROJECT_ROOT / "config" / "settings.yaml")
+    return _read_settings(str(cfg_path), cfg_path.stat().st_mtime_ns)
+
+
+@lru_cache(maxsize=4)
+def _read_settings(path: str, modified: int) -> Settings:
+    data = yaml.safe_load(Path(path).read_text())
+    data["paths"] = resolve_paths(data["paths"])
+    return Settings(data)
+
+
+def _read_yaml(path: str) -> dict[str, Any]:
+    """A YAML file, read again whenever it has changed."""
+    return _read_yaml_at(path, Path(path).stat().st_mtime_ns)
+
+
+@lru_cache(maxsize=8)
+def _read_yaml_at(path: str, modified: int) -> dict[str, Any]:
+    return yaml.safe_load(Path(path).read_text())
+
+
+def load_product(settings: Settings | None = None) -> dict[str, Any]:
+    """The app's product file (settings.product_file, config/product.yaml unless an app overrides it): what the poster
+    demo shows (poster planner) and the brief for writing hooks."""
+    return _read_yaml(resolve_path((settings or load_settings()).product_file))
 
 
 def load_env_file(path: str | None = None) -> int:
@@ -76,8 +117,8 @@ def load_env_file(path: str | None = None) -> int:
     if not path or not Path(path).is_file():
         return 0
     loaded = 0
-    for line in Path(path).read_text().splitlines():
-        line = line.strip()
+    for raw_line in Path(path).read_text().splitlines():
+        line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")

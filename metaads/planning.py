@@ -1,7 +1,9 @@
 """How many new ads the rest of the month's budget can afford. Fixed rules only: no LLM. Read-only.
 
-  budget left      = ad_planning.monthly_budget_inr - this month's spend of the managed campaigns
-  committed        = what the ACTIVE ad sets will still spend (rest of today and onward): replayed in 2-hour steps
+  budget left      = ad_planning.monthly_budget_inr - this month's spend of every campaign of the app (retired too)
+  fixed budgets    = the daily budgets of the active test/scale campaigns (a CBO campaign's own, or the ad sets' of an ABO
+                     one) x the days left: reserved FIRST, new ads in those campaigns cost nothing on top
+  committed        = what the ACTIVE per-language ad sets will still spend (rest of today and onward): replayed in 2-hour steps
                      with the real pause rule (metaads.rules.evaluate) and raise rule (decide / new_budget), their
                      forward cost per result being the recent one, so a rising CPR gets them paused in the replay
   cost of a new ad = (1-p)*loser_cost + p*winner_cost, p being the smoothed share of ad sets that became winners
@@ -10,7 +12,8 @@
                      has a new hook (on the default body), as a video or an image ad: the format that has been winning
                      gets more; one that has not won in ad_planning.format_give_up_after decided ad sets gets none
 
-Meta calls per run: three reads (ad sets with lifetime insights, daily insights of the last days, this month's spend).
+Meta calls per run: three reads (ad sets with lifetime insights, daily insights of the last days, this month's spend), plus,
+for an app with test or scale campaigns, one read of their ads and one of their campaign budgets.
 Run `python -m metaads.planning` for the JSON; the plan_new_ads MCP tool returns the same.
 """
 from __future__ import annotations
@@ -20,18 +23,19 @@ import logging
 import math
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from .adaccount import (attribution_windows_param, fetch_adsets, get_all, insights_field, make_client, managed_account,
-                        managed_rows, sum_action)
+from .accounts import BUDGET_CBO, UNIT_AD, UNIT_ADSET, Account, Campaign, get_account
+from .adaccount import (attribution_windows_param, campaign_daily_budgets, campaign_rows, fetch_ads, fetch_adsets, get_all,
+                        insights_field, managed_rows, sum_action)
 from .config import Settings
 from .jobrunner import bootstrap
 from .jobs import JobStore
 from .meta import GraphClient, IST, default_start_time
 from .money import paise_to_inr
-from .performance import (AdSet, format_reason, format_stats, hook_outcomes, image_share, is_win,
+from .performance import (Unit, format_reason, format_stats, hook_outcomes, image_share, is_win,
                           win_rate)
 from .rules import decide, evaluate, new_budget
 from .schedule import autopause_every, budget_increase_hour
@@ -47,17 +51,33 @@ class PlanningError(RuntimeError):
 
 
 @dataclass
+class FixedBudget:
+    campaign: str                    # key
+    daily_inr: float                 # what the campaign is set to spend a day, whatever its ads do
+
+
+@dataclass
+class Room:
+    """What a test campaign can still take: None = no limit configured (ad_planning.test_campaigns)."""
+    campaign: str
+    by_language: dict[str, int | None]   # language code -> new ads its ad set can take
+    total: int | None                    # new ads the whole campaign can take for its budget
+
+
+@dataclass
 class Inputs:
     now: datetime
-    languages: list[str]                             # names of the managed campaigns' languages
+    languages: list[str]                             # names of the per-language campaigns' languages
     spent_mtd: float
-    adsets: list[AdSet]
+    adsets: list[Unit]                               # ad sets of per-language campaigns and ads of test/scale ones
     videos_made_today: int
+    fixed: list[FixedBudget] = field(default_factory=list)
+    rooms: list[Room] = field(default_factory=list)
 
 
 @dataclass
 class Projection:
-    adset: AdSet
+    adset: Unit
     committed: float                # Rs still to be spent
     paused_at: datetime | None      # when the pause rule would stop it; None = runs to month end
     raises: int                     # budget raises the raise rule would make by month end
@@ -92,7 +112,7 @@ def next_midnight(t: datetime) -> datetime:
 
 # ---------------- forecast of the ad sets already running ----------------
 
-def project(a: AdSet, now: datetime, end: datetime, settings: Settings) -> Projection:
+def project(a: Unit, now: datetime, end: datetime, settings: Settings) -> Projection:
     """Replay `a` from now to `end` in steps of the auto-pause interval, with the pause and raise rules of the timers,
     the raise being checked once a day from settings.schedules.budget_increase_hour_ist."""
     pause_rules, raise_rules = settings.autopause, settings.budget_increase
@@ -135,11 +155,11 @@ def project(a: AdSet, now: datetime, end: datetime, settings: Settings) -> Proje
 
 # ---------------- what a new ad costs ----------------
 
-def cost_of_new_ad(adsets: list[AdSet], launch_days: int, settings: Settings) -> tuple[float, float, int]:
+def cost_of_new_ad(adsets: list[Unit], launch_days: int, settings: Settings) -> tuple[float, float, int]:
     """(expected cost Rs, win rate, ad sets with a decided outcome). Decided = paused (a loser unless it won first), or a win."""
     cfg = settings.ad_planning
     p, decided = win_rate(adsets, settings)
-    losers = [a.spend for a in adsets if not a.active and not is_win(a, settings)]
+    losers = [a.spend for a in adsets if a.kind == UNIT_ADSET and not a.active and not is_win(a, settings)]    # what a new ad set costs
     loser_cost = sum(losers) / len(losers) if losers else float(cfg.default_loser_spend_inr)
     winner_cost = paise_to_inr(settings.meta.daily_budget) * min(launch_days, cfg.winner_horizon_days)
     return (1 - p) * loser_cost + p * winner_cost, p, decided
@@ -197,10 +217,14 @@ def build_plan(inp: Inputs, settings: Settings) -> dict:
     remaining = monthly - spent_mtd
     days = launch_days_left(inp.now, settings)
     end = month_end(inp.now)
-    projections = [project(a, inp.now, end, settings) for a in inp.adsets if a.active]
+    projections = [project(a, inp.now, end, settings) for a in inp.adsets if a.active and a.kind == UNIT_ADSET]
     committed = sum(p.committed for p in projections) * tax
+    days_left = (end - inp.now) / DAY
+    fixed = [{"campaign": f.campaign, "daily_inr": inr(f.daily_inr), "committed_inr": inr(f.daily_inr * days_left * tax)}
+             for f in inp.fixed]
+    fixed_total = sum(f.daily_inr for f in inp.fixed) * days_left * tax
     reserve = max(0.0, remaining) * reserve_pct(inp.now, settings) / 100
-    free = remaining - committed - reserve
+    free = remaining - committed - fixed_total - reserve
     cost_net, pooled_win_rate, decided = cost_of_new_ad(inp.adsets, days, settings)
     cost = cost_net * tax
 
@@ -210,6 +234,9 @@ def build_plan(inp: Inputs, settings: Settings) -> dict:
     elif free > 0 and cost > 0:
         affordable = free / cost
         total = min(math.ceil(affordable / days), math.floor(affordable), cfg.max_new_per_day)
+    if fixed_total and remaining - fixed_total - committed < 0:
+        notes.append(f"The fixed daily budgets of {', '.join(f.campaign for f in inp.fixed)} (Rs {inr(fixed_total):,.0f} "
+                     f"for the rest of the month) already use more than the month's budget left.")
     if days and total == 0:
         notes.append("The budget left after the running ad sets and the reserve does not cover another ad.")
     if decided < cfg.prior_weight:
@@ -218,7 +245,7 @@ def build_plan(inp: Inputs, settings: Settings) -> dict:
 
     languages = inp.languages
     if "languages" in cfg:
-        wanted = [settings.languages[c] if c in settings.languages else c for c in cfg.languages]
+        wanted = [settings.languages.get(c, c) for c in cfg.languages]
         languages = [l for l in languages if l in wanted]
     winning_hooks = {lang: len({a.hook for a in inp.adsets if a.language == lang and a.hook and is_win(a, settings)})
                      for lang in languages}
@@ -259,6 +286,9 @@ def build_plan(inp: Inputs, settings: Settings) -> dict:
         "launch_day": launch_day(inp.now, settings).isoformat(),
         "launch_days_left": days,
         "committed_by_running_adsets_inr": inr(committed),
+        "fixed_budgets": fixed,
+        "committed_by_fixed_budgets_inr": inr(fixed_total),
+        "rooms": [{"campaign": r.campaign, "total": r.total, "by_language": r.by_language} for r in inp.rooms],
         "reserve_inr": inr(reserve),
         "free_for_new_ads_inr": inr(free),
         "new_adset_daily_budget_inr": inr(fresh_daily),
@@ -280,11 +310,34 @@ def build_plan(inp: Inputs, settings: Settings) -> dict:
 
 # ---------------- reading Meta and the jobs database ----------------
 
+def room_of(campaign: Campaign, live: dict[str, int], daily_budget_inr: float | None, settings: Settings) -> Room:
+    """What a test campaign can still take, from ad_planning.test_campaigns: `live` = its live ads per language code.
+    A limit that is not configured (null) leaves that part open (None)."""
+    cfg = settings.ad_planning.test_campaigns
+    per_adset, per_ad = cfg.max_ads_per_adset, cfg.min_daily_spend_per_ad_inr
+    by_language = {code: (max(0, per_adset - live.get(code, 0)) if per_adset else None) for code in campaign.adsets}
+    total = max(0, math.floor(daily_budget_inr / per_ad) - sum(live.values())) if per_ad and daily_budget_inr else None
+    return Room(campaign.key, by_language, total)
+
+
 class Planner:
     def __init__(self, settings: Settings, client: GraphClient, account_id: str, campaigns: dict[str, str],
-                 store: JobStore, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+                 store: JobStore, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 account: Account | None = None):
+        """`campaigns`: campaign id -> language name of the per-language campaigns. `account` adds the test and scale
+        campaigns: their spend counts, their fixed budgets are reserved and their ads are part of what is learned."""
         self.s, self.client, self.account_id, self.campaigns, self.store, self.clock = (
             settings, client, account_id, campaigns, store, clock)
+        self.account = account
+
+    @classmethod
+    def for_account(cls, account: Account, store: JobStore,
+                    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> "Planner":
+        """The planner of one app: its settings, its Meta client, its campaigns. RuntimeError when .env lacks a value
+        or the app has no active campaign."""
+        account.require_campaigns()
+        return cls(account.settings, account.client(), account.ad_account_id, account.language_by_campaign(), store, clock,
+                   account=account)
 
     def run(self) -> dict:
         require_monthly_budget(self.s)                               # before any Meta call
@@ -297,9 +350,14 @@ class Planner:
         name = self.s.languages[language_code] if language_code else None
         return {**hook_outcomes(adsets, self.s, name), "format_stats": format_stats(adsets, self.s)}
 
-    def _insights(self, **params: str) -> list[dict]:
-        managed = json.dumps([{"field": "campaign.id", "operator": "IN", "value": list(self.campaigns)}])
+    def _insights(self, campaign_ids: list[str] | None = None, **params: str) -> list[dict]:
+        managed = json.dumps([{"field": "campaign.id", "operator": "IN", "value": campaign_ids or list(self.campaigns)}])
         return get_all(self.client, f"act_{self.account_id}/insights", filtering=managed, **params)
+
+    def _spend_campaign_ids(self) -> list[str]:
+        """Every campaign whose spend counts for the month: the per-language ones and all the app lists, retired too."""
+        listed = [c.id for c in self.account.campaigns] if self.account else []
+        return list(dict.fromkeys([*self.campaigns, *listed]))
 
     def _adset_fields(self) -> str:
         rules = self.s.autopause
@@ -307,10 +365,10 @@ class Planner:
                 f"{insights_field(self.s, f'spend,{rules.metric_field}')}")
 
     def _adset(self, language: str, row: dict, insight: dict, job: dict | None, last_raise: float | None,
-               recent_spend: float | None, recent_results: float, spend_today: float) -> AdSet:
+               recent_spend: float | None, recent_results: float, spend_today: float) -> Unit:
         """An ad set from its Meta row, its lifetime insight, the job behind it and its delivery of the last days."""
         rules = self.s.autopause
-        return AdSet(
+        return Unit(
             id=str(row["id"]), name=row.get("name", ""), language=language, active=row.get("effective_status") == "ACTIVE",
             daily_budget=int(row["daily_budget"]) if str(row.get("daily_budget") or "").isdigit() else None,
             spend=float(insight.get("spend") or 0),
@@ -325,12 +383,13 @@ class Planner:
         today = now.astimezone(IST).date()
         window = {"since": (today - timedelta(days=self.s.ad_planning.trend_days)).isoformat(), "until": today.isoformat()}
         daily: dict[str, list[dict]] = {}
-        for r in self._insights(level="adset", time_increment="1", time_range=json.dumps(window),
+        for r in [] if not self.campaigns else self._insights(level="adset", time_increment="1", time_range=json.dumps(window),
                                 fields=f"adset_id,spend,{rules.metric_field}",
                                 action_attribution_windows=attribution_windows_param(self.s)):
             daily.setdefault(str(r["adset_id"]), []).append(r)
-        month = self._insights(level="campaign", date_preset="this_month", fields="campaign_id,spend")
-        jobs = {j["adset_id"]: j for j in self.store.uploaded_jobs()}
+        month = self._insights(self._spend_campaign_ids(), level="campaign", date_preset="this_month", fields="campaign_id,spend")
+        uploaded = self.store.uploaded_jobs()
+        by_ad_set = {j["adset_id"]: j for j in uploaded if not self._per_ad(j.get("campaign_id"))}
         last_raise = self.store.last_budget_increases()
 
         adsets = []
@@ -340,20 +399,78 @@ class Planner:
             full = [r for r in daily.get(adset_id, []) if r["date_start"] < today.isoformat()]
             spend_today = sum(float(r.get("spend") or 0) for r in daily.get(adset_id, []) if r["date_start"] == today.isoformat())
             adsets.append(self._adset(
-                language, row, insight, jobs.get(adset_id), last_raise.get(adset_id),
+                language, row, insight, by_ad_set.get(adset_id), last_raise.get(adset_id),
                 recent_spend=sum(float(r.get("spend") or 0) for r in full) / len(full) if full else None,
                 recent_results=sum(sum_action(r.get(rules.metric_field), rules.result_action_type) for r in full) / len(full)
                 if full else 0.0,
                 spend_today=spend_today))
+        fixed, rooms = [], []
+        if self.account:
+            ads, live = self._ads(uploaded)
+            adsets += ads
+            fixed, rooms = self._fixed_budgets(rows, live)
         return Inputs(now=now, languages=sorted(set(self.campaigns.values())), spent_mtd=sum(float(r.get("spend") or 0) for r in month), adsets=adsets,
-                      videos_made_today=self.store.videos_made_today())
+                      videos_made_today=self.store.videos_made_today(), fixed=fixed, rooms=rooms)
+
+    def _per_ad(self, campaign_id: str | None) -> bool:
+        """True when the campaign's ads share ad sets, so a job is found by its ad, not by its ad set."""
+        return bool(self.account) and any(c.id == campaign_id and c.shares_adsets for c in self.account.campaigns)
+
+    def _ads(self, uploaded: list[dict]) -> tuple[list[Unit], dict[str, dict[str, int]]]:
+        """(the ads of the test and scale campaigns as units, live ads per campaign key and language code). One read."""
+        account = self.account
+        campaigns = [c for c in account.campaigns if c.shares_adsets and c.key not in account.promotion_targets()]
+        if not campaigns:                      # a scale ad is the copy of a test ad: counting both would count a hook twice
+            return [], {}
+        rules = self.s.autopause
+        jobs = {j["ad_id"]: j for j in uploaded if j.get("ad_id") and self._per_ad(j.get("campaign_id"))}
+        fields = f"id,name,campaign_id,adset_id,effective_status,{insights_field(self.s, f'spend,{rules.metric_field}')}"
+        units, live = [], {c.key: {} for c in campaigns}
+        for language, campaign, row, insight in campaign_rows(account, fetch_ads(self.client, self.account_id, fields, ADSET_STATUSES),
+                                                              campaigns, "adset_id"):
+            active = row.get("effective_status") == "ACTIVE"
+            job = jobs.get(str(row["id"]))
+            if active:
+                code = account.language_code(campaign, str(row.get("adset_id")))
+                live[campaign.key][code] = live[campaign.key].get(code, 0) + 1
+            units.append(Unit(
+                id=str(row["id"]), name=row.get("name", ""), language=language, active=active, daily_budget=None,
+                spend=float(insight.get("spend") or 0), results=sum_action(insight.get(rules.metric_field), rules.result_action_type),
+                recent_spend=None, recent_results=0.0, spend_today=0.0, last_raise=None,
+                hook=(job["language"], job["spoken_text"], job["thumbnail_text"]) if job else None,
+                made=job["created"] if job else 0.0, ad_format=job["ad_format"] if job else None,
+                body=job["body"] if job else None, kind=UNIT_AD, campaign=campaign.key))
+        return units, live
+
+    def _fixed_budgets(self, adset_rows: list[dict], live: dict[str, dict[str, int]]) -> tuple[list[FixedBudget], list[Room]]:
+        """The daily budgets the active test/scale campaigns spend whatever their ads do, and the room test campaigns have."""
+        open_ones = [c for c in self.account.open_campaigns() if c.shares_adsets]
+        if not open_ones:
+            return [], []
+        budgets = campaign_daily_budgets(self.client, [c for c in open_ones if c.budget_type == BUDGET_CBO])
+        fixed, rooms, targets = [], [], self.account.promotion_targets()
+        for c in open_ones:
+            if c.budget_type == BUDGET_CBO:
+                daily = paise_to_inr(budgets.get(c.id, 0))
+            else:                                           # ABO: each ad set has its own budget
+                daily = sum(paise_to_inr(int(r["daily_budget"])) for r in adset_rows
+                            if str(r.get("campaign_id")) == c.id and r.get("effective_status") == "ACTIVE"
+                            and str(r.get("daily_budget") or "").isdigit())
+            fixed.append(FixedBudget(c.key, daily))
+            if c.key not in targets:                        # a scale campaign takes no new ads, only winners
+                rooms.append(room_of(c, live.get(c.key, {}), daily, self.s))
+        return fixed, rooms
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description="The budget plan for new ads (JSON).")
+    parser.add_argument("--account", help="the app (default: the only one)")
+    args = parser.parse_args(argv)
     settings = bootstrap()
     try:
-        account_id, campaigns = managed_account(settings, os.environ)
-        plan = Planner(settings, make_client(settings), account_id, campaigns, JobStore(settings.paths.db)).run()
+        account = get_account(settings, os.environ, args.account)
+        plan = Planner.for_account(account, JobStore.for_settings(account.settings)).run()
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

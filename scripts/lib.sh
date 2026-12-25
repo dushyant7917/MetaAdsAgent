@@ -5,7 +5,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # systemd has no login PATH, so units need uv's absolute path: PATH first, else the copy Hermes installed
 find_uv() { command -v uv || ls -d "$HOME"/.hermes/tools/uv-*/uv 2>/dev/null | sort -V | tail -1 || true; }
 
-# schedule autopause-hours | budget-hour | orphan-data-hour | old-data-hour | plan-cron   (see metaads/schedule.py; needs $UV)
+# schedule autopause-hours | budget-hour | promotion-hour | publish-hour | orphan-data-hour | old-data-hour | plan-cron   (see metaads/schedule.py; needs $UV)
 schedule() { "$UV" run --frozen --project "$REPO" python -m metaads.schedule "$1"; }
 
 # install_daily_timer UNIT MODULE HOUR_ANSWER WHAT LIVE_MODE [--apply]
@@ -32,7 +32,7 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=$REPO
 ExecStart=$UV run --frozen python -m $module$args
-TimeoutStartSec=600
+TimeoutStartSec=${START_TIMEOUT_SEC:-600}
 UNIT
 
   cat > "/etc/systemd/system/$unit.timer" <<UNIT

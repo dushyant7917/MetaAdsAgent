@@ -11,6 +11,7 @@ paths:
   # relative paths below are resolved against the project root
   work_dir: data/work
   db: data/metaads.db
+  shared_db: null              # the database every app shares for what is counted across apps (the daily video cap). null: the app's own db. REQUIRED once config/accounts.yaml lists more than one app
 
 languages:            # code -> name used in the video prompt
   hi: Hindi
@@ -33,10 +34,13 @@ language_scripts:     # code -> Unicode script name (as in unicodedata.name) a h
 schedules:                     # when the recurring jobs run: the installers (scripts/install_*) and the planner's forecast both read these
   autopause_every_hours: 2     # metaads.autopause; must divide 24, it runs on those hours of the server clock (UTC)
   budget_increase_hour_ist: 5  # metaads.budget, once a day at this hour IST
+  publish_hour_ist: 5          # metaads.publish, once a day: puts the ads waiting in the database on Meta (ads for a campaign whose ad sets exist already; they start running about an hour later, once Meta has reviewed them)
+  promotion_hour_ist: 4        # metaads.promotion, once a day at this hour IST (the autopause runs are at 3:30 and 5:30 IST; the old-data cleanup also starts at 4:00)
   daily_plan_ist: "18:00"      # the Hermes cron job that plans the next launch's ads (HH:MM IST)
   orphan_data_cleanup_hour_ist: 3   # metaads.orphan_data, once a day
   old_data_cleanup_hour_ist: 4      # metaads.old_data, once a day (reads Meta once)
 
+product_file: config/product.yaml   # what the poster demo shows and the brief for writing hooks; an app with another product points this at its own file
 default_body: navy-darkyellow-yellowbox
 
 models:
@@ -123,7 +127,7 @@ watchdog:
 meta:                          # upload to Meta (Marketing API). Secrets and IDs come from .env (META_*), see .env.example
   api_version: v25.0
   daily_budget: 50000          # paise per ad set (50000 = Rs 500)
-  cost_per_result_goal: 10000  # paise (Rs 100): target CPR (Meta cost cap), used only when an upload is asked for with the target CPR; Meta aims to keep the average cost per conversion_event at or under it
+  cost_per_result_goal: null   # paise: an app's target CPR (Meta cost cap), set per app in config/accounts.yaml (overrides: meta:); null = the app has none. Used only when an upload is asked for with the target CPR; Meta aims to keep the average cost per conversion_event at or under it
   conversion_event: START_TRIAL
   cta: INSTALL_MOBILE_APP
   country: IN                  # used when a language has no states below
@@ -161,6 +165,28 @@ limits:
   max_batch_items: 40
   daily_video_cap: 100         # video clips Veo returned per day (a failed or blocked try is not counted)
 
+campaign_templates:            # the kinds of campaign an app can have; config/accounts.yaml (see accounts.example.yaml) lists each app's campaigns, every one built from a template (metaads.accounts)
+  per_language_abo:            # one ABO campaign per language (META_CAMPAIGN_ID_<LANGUAGE>), one ad per ad set
+    budget_type: abo           # abo = a budget on every ad set; cbo = one budget on the campaign
+    unit: adset                # what autopause pauses: adset or ad
+    raise_budget: true         # metaads.budget may raise the budgets of its ad sets
+    rules: default             # name of the autopause rule profile that applies
+  test_cbo:                    # new ads are tested here; winners are promoted to a scale campaign
+    budget_type: cbo
+    unit: ad
+    raise_budget: false
+    rules: test
+  test_abo:
+    budget_type: abo
+    unit: ad
+    raise_budget: false
+    rules: test
+  scale_cbo:                   # winners from the test campaigns run here
+    budget_type: cbo
+    unit: ad
+    raise_budget: false
+    rules: scale
+
 autopause:                     # metaads.autopause, runs as set in schedules (scripts/install_autopause_timer.sh): pauses losing ACTIVE ad sets
   result_action_type: start_trial_total   # Ads Manager's "Results" for a START_TRIAL ad set, read from metric_field
   metric_field: conversions
@@ -171,12 +197,23 @@ autopause:                     # metaads.autopause, runs as set in schedules (sc
     - [6, 200]
     - [3, 225]
     - [1, 250]
+  starved_after_hours: null    # an AD older than this with no results that has spent less than starved_below_spend is paused: its campaign budget goes to other ads (null = off)
+  starved_below_spend: 0       # Rs; used with starved_after_hours
+  profiles:                    # the `rules` of a campaign_templates entry; "default" is the values above, a profile lays its own values over them
+    test: {}                   # ads in a test campaign: the same limits as above
+    scale: {}                  # ads in a scale campaign: the same limits as above (put values here to give scale ads their own)
 
 budget_increase:               # metaads.budget, runs as set in schedules (scripts/install_budget_increase_timer.sh): raises ACTIVE ad set budgets
   increase_pct: 20
   min_hours_between: 70        # hours since this tool's last increase of the ad set before it may be raised again
-  min_results_first_increase: 50   # an ad set never raised before needs this many results (learning phase over)
+  min_results_first_increase: 30   # an ad set never raised before needs this many results (learning phase over)
   max_daily_budget: 500000     # paise (Rs 5,000): a budget is never raised above this
+
+promotion:                     # metaads.promotion, runs as set in schedules (scripts/install_promotion_timer.sh): moves test ads that won to their scale campaign. A win is ad_planning.performing_min_results results at a cost per result the autopause rules allow
+  min_scale_ads: 3             # a scale campaign needs at least this many live ads to spend its daily budget on: ready ads are moved only once (live ads there + ready ads) reach it
+  max_daily_budget_per_scale_ad: 500000   # paise (Rs 5,000): the most one live ad should be given a day (the same as budget_increase.max_daily_budget, the most an ad has been shown to take). The ads a scale campaign needs are its daily budget / this, never fewer than min_scale_ads. null: only min_scale_ads applies
+  max_per_run: 10              # most ads moved in one run (a brake: moved ads spend money)
+  pause_original: true         # pause the test ad once its copy is in the scale campaign (the same post would otherwise compete with itself)
 
 orphan_data:                   # metaads.orphan_data, runs as set in schedules (scripts/install_orphan_data_cleanup_timer.sh): deletes files and folders no ad points to
   min_age_hours: 24            # a file/folder is only deleted once nothing in it changed for this long (a job may still be writing it)
@@ -209,6 +246,9 @@ ad_planning:                   # metaads.planning: how many new ads the rest of 
   prior_weight: 10             # how many decided ad sets that prior counts as
   default_loser_spend_inr: 200 # spend before a losing ad set is paused, until some have been paused
   winner_horizon_days: 7       # days at the full daily budget counted as the cost of a winner
+  test_campaigns:              # how many ads a test campaign takes (its budget is fixed, so more ads cost nothing extra but share it). null = no limit yet
+    max_ads_per_adset: 6       # live ads one language's ad set of a test campaign may hold
+    min_daily_spend_per_ad_inr: null   # Rs a test ad needs a day: the campaign's daily budget / this = the ads it can hold. null: not used, autopause's results and cost-per-result rules judge ads
 
 messages:                      # how much of a text goes into a Telegram message or a tool answer
   spoken_chars: 120            # the dialogue in an ad's caption

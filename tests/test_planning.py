@@ -8,8 +8,8 @@ import pytest
 from metaads.config import Settings, load_settings
 from metaads.jobs import JobStore
 from metaads.meta import IST, GraphClient
-from metaads.money import inr_to_paise, paise_to_inr, rupees
-from metaads.performance import AdSet, format_stats, hook_outcomes, image_share
+from metaads.money import paise_to_inr, rupees
+from metaads.performance import Unit, format_stats, hook_outcomes, image_share
 from metaads.planning import (Inputs, PlanningError, Planner, allocate, build_plan, launch_days_left, month_end,
                               next_midnight, project)
 
@@ -33,8 +33,8 @@ S = settings()
 
 def adset(id="1", language="Hindi", active=True, budget=50000, spend=0.0, results=0, recent_spend=None,
           recent_results=0.0, spend_today=0.0, last_raise=None, hook=None, made=0.0,
-          ad_format=None, body=None) -> AdSet:
-    return AdSet(id, f"as {id}", language, active, budget, spend, results, recent_spend, recent_results, spend_today,
+          ad_format=None, body=None) -> Unit:
+    return Unit(id, f"as {id}", language, active, budget, spend, results, recent_spend, recent_results, spend_today,
                  last_raise, hook, made, ad_format, body)
 
 
@@ -43,8 +43,7 @@ def inputs(adsets=(), spent=0.0, now=NOW, videos=0, languages=("Hindi", "Tamil")
 
 
 def test_money_conversions_round_trip():
-    assert inr_to_paise(500) == 50000 and paise_to_inr(50000) == 500
-    assert inr_to_paise(paise_to_inr(12345)) == 12345 and rupees(123456) == "1,234.56"
+    assert paise_to_inr(50000) == 500 and rupees(123456) == "1,234.56"
 
 
 @pytest.mark.parametrize("now,days", [
@@ -198,7 +197,7 @@ def test_the_daily_video_cap_turns_the_extra_new_hooks_into_image_ads():
     assert images > 0 and any("video cap" in n for n in plan["notes"])
 
 
-def _decided(fmt: str, wins: int, losses: int, start: int = 0) -> list[AdSet]:
+def _decided(fmt: str, wins: int, losses: int, start: int = 0) -> list[Unit]:
     """Ad sets of one format with a decided outcome: wins reached the bar (and were paused later, so they commit no
     more spend), losses were paused early."""
     won = [adset(id=f"{fmt}w{start + i}", active=False, spend=3000, results=60, ad_format=fmt) for i in range(wins)]

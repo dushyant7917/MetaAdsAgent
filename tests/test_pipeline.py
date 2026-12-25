@@ -87,7 +87,7 @@ class Fakes:
             if self.no_speech:
                 return []
             return [{"i": i, "word": w, "start": 0.3 + i * 0.5, "end": 0.7 + i * 0.5}
-                    for i, w in enumerate("aap ko aisi news video banani hai".split())]
+                    for i, w in enumerate(["aap", "ko", "aisi", "news", "video", "banani", "hai"])]
 
         def plan(text, lang, words, dur, hint=None):
             self.plan_hints.append(hint)
